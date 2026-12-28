@@ -1,0 +1,19 @@
+# Built binaries and release artifacts
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+dist/
+signed/
+
+# Environment & local secret files
+.env
+.env.*
+
+# Temporary & OS files
+*.tmp
+*.part
+.DS_Store
+Thumbs.db

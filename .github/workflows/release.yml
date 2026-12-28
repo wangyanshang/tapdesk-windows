@@ -1,0 +1,277 @@
+name: Release Windows Companion
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Semantic version without leading v (e.g. 1.1.1)'
+        required: true
+        default: '1.1.1'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test & Build Windows Release Binaries
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      artifact_id: ${{ steps.upload_unsigned.outputs.artifact-id }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Resolve release version
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          if ($env:EVENT_NAME -eq "workflow_dispatch") {
+            $ver = $env:INPUT_VERSION.Trim() -replace '^v', ''
+            $tag = "v$ver"
+          } else {
+            $tag = $env:REF_NAME.Trim()
+            $ver = $tag -replace '^v', ''
+          }
+          if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([\-+][0-9A-Za-z\.\-]+)?$') {
+            throw "Invalid semantic version: $ver"
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag_name=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Setup Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Go Vet (windows/amd64 and windows/arm64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $env:CGO_ENABLED = "0"
+          $env:GOOS = "windows"
+
+          $env:GOARCH = "amd64"
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $env:GOARCH = "arm64"
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Unit & Security Tests with Race Detector
+        shell: pwsh
+        env:
+          CGO_ENABLED: '1'
+          MACTAP_SKIP_LIVE_RELAY: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          go test -race -count=1 ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows amd64 & arm64 GUI binaries (CGO_ENABLED=0)
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $version = $env:RELEASE_VERSION
+          $ldflags = "-s -w -H=windowsgui -X mactap-windows/companion.CompanionVersion=$version -X mactap-windows/ade.HelperVersion=$version -X mactap-windows/ui.AppVersion=$version"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $env:CGO_ENABLED = "0"
+          $env:GOOS = "windows"
+
+          $env:GOARCH = "amd64"
+          go build -trimpath -ldflags="$ldflags" -o "dist/TapDesk-Windows-$version-amd64.exe" ./cmd/mactap-windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $env:GOARCH = "arm64"
+          go build -trimpath -ldflags="$ldflags" -o "dist/TapDesk-Windows-$version-arm64.exe" ./cmd/mactap-windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $files = @(
+            "TapDesk-Windows-$version-amd64.exe",
+            "TapDesk-Windows-$version-arm64.exe"
+          )
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Path "dist/$f" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $f"
+          }
+          [System.IO.File]::WriteAllLines("$PWD/dist/SHA256SUMS.txt", [string[]]@($lines))
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Upload unsigned Windows binaries artifact
+        id: upload_unsigned
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned-windows-binaries
+          path: |
+            dist/TapDesk-Windows-${{ steps.meta.outputs.version }}-amd64.exe
+            dist/TapDesk-Windows-${{ steps.meta.outputs.version }}-arm64.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  # Ready-to-enable SignPath Foundation code signing job (non-blocking while approval is pending).
+  # Once approved by SignPath Foundation:
+  #   1. Embed Windows PE VS_VERSION_INFO metadata (ProductName, ProductVersion) via go-winres/.syso if required by your SignPath artifact configuration.
+  #   2. Add repository secrets: SIGNPATH_ORGANIZATION_ID and SIGNPATH_API_TOKEN
+  #   3. (Optional) Set repository variables: SIGNPATH_PROJECT_SLUG, SIGNPATH_SIGNING_POLICY_SLUG, SIGNPATH_ARTIFACT_CONFIG_SLUG
+  #   4. Set repository variable: SIGNPATH_ENABLED = true
+  sign-with-signpath:
+    name: Sign Binaries via SignPath Foundation
+    needs: build
+    if: ${{ vars.SIGNPATH_ENABLED == 'true' }}
+    runs-on: windows-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Verify SignPath secrets are configured
+        shell: pwsh
+        env:
+          SP_ORG: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          SP_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          if ([string]::IsNullOrWhiteSpace($env:SP_ORG) -or [string]::IsNullOrWhiteSpace($env:SP_TOKEN)) {
+            throw "SIGNPATH_ENABLED is true, but SIGNPATH_ORGANIZATION_ID or SIGNPATH_API_TOKEN secret is missing."
+          }
+
+      - name: Submit signing request to SignPath.io
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'tapdesk-windows' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_SLUG }}
+          github-artifact-id: ${{ needs.build.outputs.artifact_id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+
+      - name: Recompute SHA256SUMS.txt for signed binaries
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $version = $env:RELEASE_VERSION
+          $files = @(
+            "TapDesk-Windows-$version-amd64.exe",
+            "TapDesk-Windows-$version-arm64.exe"
+          )
+          $lines = foreach ($f in $files) {
+            $full = Get-ChildItem -Path signed -Recurse -Filter $f | Select-Object -First 1
+            if (-not $full) {
+              throw "Expected signed binary not found: $f"
+            }
+            if ($full.DirectoryName -ne (Resolve-Path signed).Path) {
+              Move-Item -Force -Path $full.FullName -Destination "signed/$f"
+            }
+            $hash = (Get-FileHash -Path "signed/$f" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $f"
+          }
+          [System.IO.File]::WriteAllLines("$PWD/signed/SHA256SUMS.txt", [string[]]@($lines))
+          Get-Content signed/SHA256SUMS.txt
+
+      - name: Upload signed Windows binaries artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signed-windows-binaries
+          path: |
+            signed/TapDesk-Windows-${{ needs.build.outputs.version }}-amd64.exe
+            signed/TapDesk-Windows-${{ needs.build.outputs.version }}-arm64.exe
+            signed/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: [build, sign-with-signpath]
+    if: ${{ always() && needs.build.result == 'success' && (needs.sign-with-signpath.result == 'success' || needs.sign-with-signpath.result == 'skipped') }}
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download signed binaries (when SignPath signing ran)
+        if: ${{ needs.sign-with-signpath.result == 'success' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: signed-windows-binaries
+          path: release-assets
+
+      - name: Download unsigned binaries (while SignPath approval is pending)
+        if: ${{ needs.sign-with-signpath.result == 'skipped' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-windows-binaries
+          path: release-assets
+
+      - name: Prepare release notes
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          SIGN_RESULT: ${{ needs.sign-with-signpath.result }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $version = $env:RELEASE_VERSION
+          $signed = $env:SIGN_RESULT -eq "success"
+          if ($signed) {
+            $status = "Binaries in this release were built on GitHub-hosted ``windows-latest`` runners and Authenticode code-signed via SignPath.io with a SignPath Foundation certificate."
+          } else {
+            $status = "Binaries in this release were built on GitHub-hosted ``windows-latest`` runners (currently **unsigned** while SignPath Foundation open-source code signing approval is pending). Verify ``SHA256SUMS.txt`` before running; if Windows Defender SmartScreen prompts, click **More info** -> **Run anyway**."
+          }
+          $notes = @"
+          ## TapDesk Windows Companion v$version
+
+          $status
+
+          ### Assets
+          - ``TapDesk-Windows-$version-amd64.exe`` — Windows x86-64 (user-mode, ``CGO_ENABLED=0``)
+          - ``TapDesk-Windows-$version-arm64.exe`` — Windows ARM64 (user-mode, ``CGO_ENABLED=0``)
+          - ``SHA256SUMS.txt`` — SHA-256 verification digests
+
+          ### Build Provenance
+          - Built directly from source in GitHub Actions on ``windows-latest`` (``-trimpath``, ``CGO_ENABLED=0``).
+          - See ``CODE_SIGNING_POLICY.md``, ``SECURITY.md``, and ``PRIVACY.md`` in the repository.
+          "@
+          Set-Content -Path release-notes.md -Value $notes -Encoding UTF8
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: ${{ needs.build.outputs.tag_name }}
+          name: TapDesk Windows Companion ${{ needs.build.outputs.tag_name }}
+          body_path: release-notes.md
+          prerelease: ${{ needs.sign-with-signpath.result != 'success' }}
+          files: |
+            release-assets/TapDesk-Windows-${{ needs.build.outputs.version }}-amd64.exe
+            release-assets/TapDesk-Windows-${{ needs.build.outputs.version }}-arm64.exe
+            release-assets/SHA256SUMS.txt

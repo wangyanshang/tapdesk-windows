@@ -1,0 +1,95 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build-windows:
+    name: Vet, Race Test & Build (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Go Vet (windows/amd64 and windows/arm64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $env:CGO_ENABLED = "0"
+          $env:GOOS = "windows"
+
+          $env:GOARCH = "amd64"
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $env:GOARCH = "arm64"
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Unit & Security Tests with Race Detector
+        shell: pwsh
+        env:
+          CGO_ENABLED: '1'
+          MACTAP_SKIP_LIVE_RELAY: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          go test -race -count=1 ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows amd64 & arm64 GUI binaries (CGO_ENABLED=0)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $version = "1.1.1"
+          $ldflags = "-s -w -H=windowsgui -X mactap-windows/companion.CompanionVersion=$version -X mactap-windows/ade.HelperVersion=$version -X mactap-windows/ui.AppVersion=$version"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $env:CGO_ENABLED = "0"
+          $env:GOOS = "windows"
+
+          $env:GOARCH = "amd64"
+          go build -trimpath -ldflags="$ldflags" -o "dist/TapDesk-Windows-$version-amd64.exe" ./cmd/mactap-windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $env:GOARCH = "arm64"
+          go build -trimpath -ldflags="$ldflags" -o "dist/TapDesk-Windows-$version-arm64.exe" ./cmd/mactap-windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $files = @(
+            "TapDesk-Windows-$version-amd64.exe",
+            "TapDesk-Windows-$version-arm64.exe"
+          )
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Path "dist/$f" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $f"
+          }
+          [System.IO.File]::WriteAllLines("$PWD/dist/SHA256SUMS.txt", [string[]]@($lines))
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Upload CI Windows build artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-windows-binaries
+          path: |
+            dist/TapDesk-Windows-*.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14

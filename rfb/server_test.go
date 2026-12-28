@@ -1,0 +1,566 @@
+package rfb
+
+import (
+	"bytes"
+	"compress/zlib"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"testing"
+	"time"
+
+	"mactap-windows/capture"
+	"mactap-windows/input"
+)
+
+func TestRFBAuthEncodingsResizeAndFlush(t *testing.T) {
+	capStub := capture.NewStubCapturer(128, 96)
+	recBackend := &input.RecordingBackend{}
+	secret := "Xk92Pm4Q"
+
+	srv, err := NewServer(Config{
+		DesktopName:  "Win11-Test",
+		Secret:       secret,
+		Capturer:     capStub,
+		InputBackend: recBackend,
+		ReadTimeout:  10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	port, err := srv.StartWithFallback(0, 0)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Close()
+
+	// 1. Verify SecurityType 2 ONLY and wrong password rejection
+	badConn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial badConn: %v", err)
+	}
+	ver := make([]byte, 12)
+	if _, err := io.ReadFull(badConn, ver); err != nil || string(ver) != ProtocolVersion {
+		t.Fatalf("version mismatch: %q err=%v", ver, err)
+	}
+	_, _ = badConn.Write([]byte(ProtocolVersion))
+	secHdr := make([]byte, 2)
+	if _, err := io.ReadFull(badConn, secHdr); err != nil || secHdr[0] != 1 || secHdr[1] != SecurityTypeVNCAuth {
+		t.Fatalf("expected ONLY SecurityType 2, got %v err=%v", secHdr, err)
+	}
+	_, _ = badConn.Write([]byte{SecurityTypeVNCAuth})
+	ch := make([]byte, 16)
+	if _, err := io.ReadFull(badConn, ch); err != nil {
+		t.Fatalf("read challenge: %v", err)
+	}
+	wrongResp, _ := VNCAuthEncrypt(ch, "WrongPwd")
+	_, _ = badConn.Write(wrongResp)
+	var statusBuf [4]byte
+	if _, err := io.ReadFull(badConn, statusBuf[:]); err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	if binary.BigEndian.Uint32(statusBuf[:]) == 0 {
+		t.Fatalf("expected auth failure for wrong password")
+	}
+	_ = badConn.Close()
+
+	// 2. Full authenticated session testing Raw, Zlib (persistent z_stream), CopyRect, DesktopSize, ExtendedDesktopSize, and input flush
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial conn: %v", err)
+	}
+	_, _ = io.ReadFull(conn, ver)
+	_, _ = conn.Write([]byte(ProtocolVersion))
+	_, _ = io.ReadFull(conn, secHdr)
+	_, _ = conn.Write([]byte{SecurityTypeVNCAuth})
+	_, _ = io.ReadFull(conn, ch)
+	goodResp, _ := VNCAuthEncrypt(ch, secret)
+	_, _ = conn.Write(goodResp)
+	_, _ = io.ReadFull(conn, statusBuf[:])
+	if binary.BigEndian.Uint32(statusBuf[:]) != 0 {
+		t.Fatalf("expected auth OK, got %d", binary.BigEndian.Uint32(statusBuf[:]))
+	}
+
+	// ClientInit (shared=1) + ServerInit
+	_, _ = conn.Write([]byte{1})
+	srvInit := make([]byte, 24)
+	if _, err := io.ReadFull(conn, srvInit); err != nil {
+		t.Fatalf("ServerInit: %v", err)
+	}
+	w := int(binary.BigEndian.Uint16(srvInit[0:2]))
+	h := int(binary.BigEndian.Uint16(srvInit[2:4]))
+	nameLen := int(binary.BigEndian.Uint32(srvInit[20:24]))
+	nameBytes := make([]byte, nameLen)
+	_, _ = io.ReadFull(conn, nameBytes)
+	if w != 128 || h != 96 || string(nameBytes) != "Win11-Test" {
+		t.Fatalf("unexpected ServerInit: %dx%d %q", w, h, nameBytes)
+	}
+
+	// SetPixelFormat BGRA32
+	pfMsg := make([]byte, 20)
+	pfMsg[0] = ClientMsgSetPixelFormat
+	pfBytes := PixelFormatBGRA32.Marshal()
+	copy(pfMsg[4:20], pfBytes[:])
+	_, _ = conn.Write(pfMsg)
+
+	// 2a. Test Raw encoding first (only Raw advertised)
+	sendSetEncodings(conn, []int32{EncodingRaw})
+	sendFBURequest(conn, false, 128, 96)
+	rects := readFBU(t, conn, nil)
+	if len(rects) != 1 || rects[0].enc != EncodingRaw || len(rects[0].data) != 128*96*4 {
+		t.Fatalf("expected 1 Raw full rect, got %d enc=%d len=%d", len(rects), rects[0].enc, len(rects[0].data))
+	}
+
+	// 2b. Test persistent Zlib stream across 2 consecutive updates + DesktopSize (-223)
+	sendSetEncodings(conn, []int32{EncodingZlib, EncodingCopyRect, EncodingRaw, EncodingDesktopSize})
+
+	// Paint a small dirty region -> incremental Zlib update
+	capStub.PaintRect(capture.Rect{X: 0, Y: 0, W: 32, H: 32}, 0x11, 0x22, 0x33)
+	sendFBURequest(conn, true, 128, 96)
+
+	var zPipeBuf bytes.Buffer
+	rects = readFBU(t, conn, nil)
+	if len(rects) == 0 || rects[0].enc != EncodingZlib {
+		t.Fatalf("expected Zlib rect, got %+v", rects)
+	}
+	zPipeBuf.Write(rects[0].data)
+	zr, err := zlib.NewReader(&zPipeBuf)
+	if err != nil {
+		t.Fatalf("zlib.NewReader: %v", err)
+	}
+	raw1 := make([]byte, rects[0].w*rects[0].h*4)
+	if _, err := io.ReadFull(zr, raw1); err != nil {
+		t.Fatalf("zlib decompress #1: %v", err)
+	}
+	if raw1[0] != 0x11 || raw1[1] != 0x22 || raw1[2] != 0x33 {
+		t.Fatalf("unexpected decoded BGRA pixel: %x %x %x", raw1[0], raw1[1], raw1[2])
+	}
+
+	// Second Zlib update on the SAME persistent z_stream
+	capStub.PaintRect(capture.Rect{X: 64, Y: 0, W: 32, H: 32}, 0x44, 0x55, 0x66)
+	sendFBURequest(conn, true, 128, 96)
+	rects2 := readFBU(t, conn, nil)
+	if len(rects2) == 0 || rects2[0].enc != EncodingZlib {
+		t.Fatalf("expected second Zlib rect, got %+v", rects2)
+	}
+	zPipeBuf.Write(rects2[0].data)
+	raw2 := make([]byte, rects2[0].w*rects2[0].h*4)
+	if _, err := io.ReadFull(zr, raw2); err != nil {
+		t.Fatalf("zlib decompress #2 on persistent stream: %v", err)
+	}
+	if raw2[0] != 0x44 || raw2[1] != 0x55 || raw2[2] != 0x66 {
+		t.Fatalf("unexpected decoded BGRA pixel #2: %x %x %x", raw2[0], raw2[1], raw2[2])
+	}
+
+	// 2c. Test CopyRect (1) vertical scroll by shifting frame up 16px
+	curFrame, _ := capStub.Capture()
+	scrolled := curFrame.Clone()
+	rowBytes := scrolled.Width * 4
+	copy(scrolled.Pixels[0:(scrolled.Height-16)*rowBytes], curFrame.Pixels[16*rowBytes:])
+	for i := (scrolled.Height - 16) * rowBytes; i < len(scrolled.Pixels); i++ {
+		scrolled.Pixels[i] = 0xAA
+	}
+	capStub.SetFrame(scrolled)
+	sendFBURequest(conn, true, 128, 96)
+	rectsCR := readFBU(t, conn, nil)
+	if len(rectsCR) < 2 || rectsCR[0].enc != EncodingCopyRect {
+		t.Fatalf("expected CopyRect + exposed strip, got %d rects first enc=%d", len(rectsCR), rectsCR[0].enc)
+	}
+
+	// 2d. Test DesktopSize (-223) resize
+	capStub.SetFrame(capture.NewStubCapturer(160, 120).CaptureNoErr())
+	sendFBURequest(conn, true, 128, 96)
+	rectsResize := readFBU(t, conn, nil)
+	if len(rectsResize) < 2 || rectsResize[0].enc != EncodingDesktopSize || rectsResize[0].w != 160 || rectsResize[0].h != 120 {
+		t.Fatalf("expected DesktopSize (-223) 160x120, got %+v", rectsResize[0])
+	}
+
+	// 2e. Test ExtendedDesktopSize (-308) resize
+	sendSetEncodings(conn, []int32{EncodingRaw, EncodingExtendedDesktopSize})
+	capStub.SetFrame(capture.NewStubCapturer(200, 150).CaptureNoErr())
+	sendFBURequest(conn, true, 160, 120)
+	rectsExt := readFBU(t, conn, nil)
+	if len(rectsExt) < 2 || rectsExt[0].enc != EncodingExtendedDesktopSize || rectsExt[0].w != 200 || rectsExt[0].h != 150 {
+		t.Fatalf("expected ExtendedDesktopSize (-308) 200x150, got %+v", rectsExt[0])
+	}
+
+	// 2f. Send held Ctrl + Left mouse down, then abruptly close TCP -> verify server flushes held state!
+	var keyDown [8]byte
+	keyDown[0] = ClientMsgKeyEvent
+	keyDown[1] = 1
+	binary.BigEndian.PutUint32(keyDown[4:8], 0xFFE3) // Ctrl_L
+	_, _ = conn.Write(keyDown[:])
+
+	var ptrDown [6]byte
+	ptrDown[0] = ClientMsgPointerEvent
+	ptrDown[1] = input.ButtonLeft
+	binary.BigEndian.PutUint16(ptrDown[2:4], 50)
+	binary.BigEndian.PutUint16(ptrDown[4:6], 60)
+	_, _ = conn.Write(ptrDown[:])
+
+	time.Sleep(40 * time.Millisecond)
+	_ = conn.Close()
+
+	// Wait briefly for server goroutine defer FlushAll() to execute
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		var sawCtrlUp, sawBtnUp bool
+		for _, ev := range recBackend.Snapshot() {
+			if ev.Kind == "vk" && ev.VK == input.VKLControl && !ev.Down {
+				sawCtrlUp = true
+			}
+			if ev.Kind == "button" && ev.Button == input.ButtonLeft && !ev.Down {
+				sawBtnUp = true
+			}
+		}
+		if sawCtrlUp && sawBtnUp {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("server did not flush held modifier and mouse button on abrupt disconnect")
+}
+
+func TestRFBPortFallback(t *testing.T) {
+	// Occupy an ephemeral port, then verify StartWithFallback picks the fallback port cleanly.
+	occupy, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatalf("listen occupy: %v", err)
+	}
+	defer occupy.Close()
+	busyPort := uint16(occupy.Addr().(*net.TCPAddr).Port)
+
+	// Find a free fallback port
+	probe, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatalf("listen probe: %v", err)
+	}
+	fallbackPort := uint16(probe.Addr().(*net.TCPAddr).Port)
+	_ = probe.Close()
+
+	srv, err := NewServer(Config{
+		Secret:   "Test1234",
+		Capturer: capture.NewStubCapturer(64, 64),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	bound, err := srv.StartWithFallback(busyPort, fallbackPort)
+	if err != nil {
+		t.Fatalf("StartWithFallback: %v", err)
+	}
+	defer srv.Close()
+	if bound != fallbackPort {
+		t.Fatalf("expected fallback port %d, got %d", fallbackPort, bound)
+	}
+}
+
+type fakeAddrConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c *fakeAddrConn) RemoteAddr() net.Addr { return c.remote }
+
+type pipeListener struct {
+	ch     chan net.Conn
+	closed chan struct{}
+}
+
+func newPipeListener() *pipeListener {
+	return &pipeListener{
+		ch:     make(chan net.Conn, 32),
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ch:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	select {
+	case <-l.closed:
+	default:
+		close(l.closed)
+	}
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv6unspecified, Port: 5900}
+}
+
+func (l *pipeListener) dialFrom(remote *net.TCPAddr) net.Conn {
+	client, server := net.Pipe()
+	l.ch <- &fakeAddrConn{Conn: server, remote: remote}
+	return client
+}
+
+func TestRFBServerGlobalIPv6AuthAndSlash64RateLimit(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	cfg := DefaultRateLimitConfig()
+	cfg.Now = func() time.Time { return now }
+	limiter := NewAuthRateLimiter(cfg)
+
+	secret := "Xk92Pm4Q"
+	srv, err := NewServer(Config{
+		DesktopName: "Win11-IPv6",
+		Secret:      secret,
+		Capturer:    capture.NewStubCapturer(64, 64),
+		AllowPeer:   IsAllowedRFBPeerAddr,
+		RateLimiter: limiter,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	ln := newPipeListener()
+	srv.mu.Lock()
+	srv.listener = ln
+	srv.mu.Unlock()
+	srv.wg.Add(1)
+	go srv.acceptLoop(ln)
+	defer srv.Close()
+
+	// 1. Public IPv4 MUST be rejected immediately before any RFB banner bytes are sent.
+	pubV4 := ln.dialFrom(tcpAddr("198.51.100.9", 45000))
+	_ = pubV4.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 12)
+	if n, err := pubV4.Read(buf); err == nil || n != 0 {
+		t.Fatalf("public IPv4 should be closed immediately, got n=%d err=%v", n, err)
+	}
+	_ = pubV4.Close()
+
+	// 2. Global unicast IPv6 (RFC 3849 2001:db8::1 inside 2000::/3) MUST succeed with valid VNC Auth.
+	v6Good := ln.dialFrom(tcpAddr("2001:db8:cafe:1::1", 45001))
+	_ = v6Good.SetDeadline(time.Now().Add(3 * time.Second))
+	ver := make([]byte, 12)
+	if _, err := io.ReadFull(v6Good, ver); err != nil || string(ver) != ProtocolVersion {
+		t.Fatalf("IPv6 banner failed: %q err=%v", ver, err)
+	}
+	_, _ = v6Good.Write([]byte(ProtocolVersion))
+	sec := make([]byte, 2)
+	if _, err := io.ReadFull(v6Good, sec); err != nil || sec[0] != 1 || sec[1] != SecurityTypeVNCAuth {
+		t.Fatalf("expected ONLY SecurityType 2 on IPv6, got %v err=%v", sec, err)
+	}
+	_, _ = v6Good.Write([]byte{SecurityTypeVNCAuth})
+	ch := make([]byte, 16)
+	if _, err := io.ReadFull(v6Good, ch); err != nil {
+		t.Fatalf("read challenge: %v", err)
+	}
+	resp, _ := VNCAuthEncrypt(ch, secret)
+	_, _ = v6Good.Write(resp)
+	var status [4]byte
+	if _, err := io.ReadFull(v6Good, status[:]); err != nil || binary.BigEndian.Uint32(status[:]) != 0 {
+		t.Fatalf("expected VNC Auth OK over 2000::/3, status=%v err=%v", status, err)
+	}
+	// Pre-auth slot MUST have been released immediately after VNC Auth succeeded.
+	if got := limiter.GlobalPreAuthCount(); got != 0 {
+		t.Fatalf("expected GlobalPreAuthCount=0 after auth success, got %d", got)
+	}
+	_ = v6Good.Close()
+
+	// 3. 5 wrong VNC Auth attempts rotating /128 inside 2001:db8:beef:9::/64 -> 6th attempt rejected pre-banner.
+	for i := 1; i <= 5; i++ {
+		c := ln.dialFrom(tcpAddr(fmt.Sprintf("2001:db8:beef:9::%x", i), 46000+i))
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := io.ReadFull(c, ver); err != nil {
+			t.Fatalf("wrong attempt %d banner failed: %v", i, err)
+		}
+		_, _ = c.Write([]byte(ProtocolVersion))
+		_, _ = io.ReadFull(c, sec)
+		_, _ = c.Write([]byte{SecurityTypeVNCAuth})
+		_, _ = io.ReadFull(c, ch)
+		badResp, _ := VNCAuthEncrypt(ch, "WrongPwd")
+		_, _ = c.Write(badResp)
+		if _, err := io.ReadFull(c, status[:]); err != nil || binary.BigEndian.Uint32(status[:]) == 0 {
+			t.Fatalf("wrong attempt %d should fail auth", i)
+		}
+		// Drain reason string and wait for server EOF so defer releasePreAuth() has completed deterministically.
+		_, _ = io.ReadAll(c)
+		_ = c.Close()
+	}
+
+	// 6th attempt from another /128 in the same /64 MUST be closed pre-banner due to lockout.
+	lockedConn := ln.dialFrom(tcpAddr("2001:db8:beef:9::9999", 46099))
+	_ = lockedConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, err := lockedConn.Read(buf); err == nil || n != 0 {
+		t.Fatalf("locked /64 prefix should be closed pre-banner, got n=%d err=%v", n, err)
+	}
+	_ = lockedConn.Close()
+}
+
+func TestRFBServerPreAuthDeadlineClearedAfterAuth(t *testing.T) {
+	cfg := DefaultRateLimitConfig()
+	cfg.PreAuthDeadline = 80 * time.Millisecond
+	limiter := NewAuthRateLimiter(cfg)
+
+	secret := "Xk92Pm4Q"
+	srv, err := NewServer(Config{
+		DesktopName: "Win11-Deadline",
+		Secret:      secret,
+		Capturer:    capture.NewStubCapturer(64, 64),
+		AllowPeer:   IsAllowedRFBPeerAddr,
+		RateLimiter: limiter,
+		ReadTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ln := newPipeListener()
+	srv.mu.Lock()
+	srv.listener = ln
+	srv.mu.Unlock()
+	srv.wg.Add(1)
+	go srv.acceptLoop(ln)
+	defer srv.Close()
+
+	// 1. Stalled pre-auth client MUST be disconnected when PreAuthDeadline expires, releasing slot.
+	stalled := ln.dialFrom(tcpAddr("2001:db8:dead:1::1", 51000))
+	ver := make([]byte, 12)
+	if _, err := io.ReadFull(stalled, ver); err != nil {
+		t.Fatalf("stalled banner: %v", err)
+	}
+	// Do not respond; wait for server pre-auth deadline to close the connection.
+	_ = stalled.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadAll(stalled); err != nil {
+		t.Fatalf("expected clean EOF on pre-auth timeout, got %v", err)
+	}
+	_ = stalled.Close()
+	if got := limiter.GlobalPreAuthCount(); got != 0 {
+		t.Fatalf("expected GlobalPreAuthCount=0 after pre-auth timeout, got %d", got)
+	}
+
+	// 2. Authenticated client MUST survive longer than PreAuthDeadline (deadline cleared after VNC Auth).
+	good := ln.dialFrom(tcpAddr("2001:db8:dead:2::1", 51001))
+	defer good.Close()
+	_ = good.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.ReadFull(good, ver); err != nil {
+		t.Fatalf("good banner: %v", err)
+	}
+	_, _ = good.Write([]byte(ProtocolVersion))
+	sec := make([]byte, 2)
+	_, _ = io.ReadFull(good, sec)
+	_, _ = good.Write([]byte{SecurityTypeVNCAuth})
+	ch := make([]byte, 16)
+	_, _ = io.ReadFull(good, ch)
+	resp, _ := VNCAuthEncrypt(ch, secret)
+	_, _ = good.Write(resp)
+	var status [4]byte
+	if _, err := io.ReadFull(good, status[:]); err != nil || binary.BigEndian.Uint32(status[:]) != 0 {
+		t.Fatalf("auth failed: status=%v err=%v", status, err)
+	}
+	_, _ = good.Write([]byte{1}) // ClientInit
+	srvInit := make([]byte, 24+len("Win11-Deadline"))
+	if _, err := io.ReadFull(good, srvInit); err != nil {
+		t.Fatalf("ServerInit: %v", err)
+	}
+
+	// Wait past PreAuthDeadline (80ms) -> session must still respond to FBU request!
+	time.Sleep(150 * time.Millisecond)
+	sendSetEncodings(good, []int32{EncodingRaw})
+	sendFBURequest(good, false, 64, 64)
+	rects := readFBU(t, good, nil)
+	if len(rects) != 1 || rects[0].enc != EncodingRaw {
+		t.Fatalf("session killed after PreAuthDeadline: rects=%+v", rects)
+	}
+}
+
+type parsedRect struct {
+	x, y, w, h int
+	enc        int32
+	data       []byte
+}
+
+func sendSetEncodings(conn net.Conn, encs []int32) {
+	buf := make([]byte, 4+len(encs)*4)
+	buf[0] = ClientMsgSetEncodings
+	binary.BigEndian.PutUint16(buf[2:4], uint16(len(encs)))
+	for i, e := range encs {
+		binary.BigEndian.PutUint32(buf[4+i*4:8+i*4], uint32(e))
+	}
+	_, _ = conn.Write(buf)
+}
+
+func sendFBURequest(conn net.Conn, inc bool, w, h uint16) {
+	var buf [10]byte
+	buf[0] = ClientMsgFramebufferUpdateRequest
+	if inc {
+		buf[1] = 1
+	}
+	binary.BigEndian.PutUint16(buf[6:8], w)
+	binary.BigEndian.PutUint16(buf[8:10], h)
+	_, _ = conn.Write(buf[:])
+}
+
+func readFBU(t *testing.T, conn net.Conn, _ io.Reader) []parsedRect {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var hdr [4]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		t.Fatalf("read FBU header: %v", err)
+	}
+	if hdr[0] != ServerMsgFramebufferUpdate {
+		t.Fatalf("unexpected server msg type %d", hdr[0])
+	}
+	count := int(binary.BigEndian.Uint16(hdr[2:4]))
+	out := make([]parsedRect, 0, count)
+	for i := 0; i < count; i++ {
+		var rh [12]byte
+		if _, err := io.ReadFull(conn, rh[:]); err != nil {
+			t.Fatalf("read rect header: %v", err)
+		}
+		r := parsedRect{
+			x:   int(binary.BigEndian.Uint16(rh[0:2])),
+			y:   int(binary.BigEndian.Uint16(rh[2:4])),
+			w:   int(binary.BigEndian.Uint16(rh[4:6])),
+			h:   int(binary.BigEndian.Uint16(rh[6:8])),
+			enc: int32(binary.BigEndian.Uint32(rh[8:12])),
+		}
+		switch r.enc {
+		case EncodingRaw:
+			r.data = make([]byte, r.w*r.h*4)
+			if _, err := io.ReadFull(conn, r.data); err != nil {
+				t.Fatalf("read Raw rect: %v", err)
+			}
+		case EncodingCopyRect:
+			r.data = make([]byte, 4)
+			if _, err := io.ReadFull(conn, r.data); err != nil {
+				t.Fatalf("read CopyRect: %v", err)
+			}
+		case EncodingZlib:
+			var lb [4]byte
+			if _, err := io.ReadFull(conn, lb[:]); err != nil {
+				t.Fatalf("read Zlib len: %v", err)
+			}
+			n := int(binary.BigEndian.Uint32(lb[:]))
+			r.data = make([]byte, n)
+			if _, err := io.ReadFull(conn, r.data); err != nil {
+				t.Fatalf("read Zlib body: %v", err)
+			}
+		case EncodingDesktopSize:
+			// no payload
+		case EncodingExtendedDesktopSize:
+			var extHdr [4]byte
+			if _, err := io.ReadFull(conn, extHdr[:]); err != nil {
+				t.Fatalf("read ExtDesktopSize hdr: %v", err)
+			}
+			numScreens := int(extHdr[0])
+			r.data = make([]byte, numScreens*16)
+			if _, err := io.ReadFull(conn, r.data); err != nil {
+				t.Fatalf("read ExtDesktopSize screens: %v", err)
+			}
+		default:
+			t.Fatalf("unexpected encoding %d", r.enc)
+		}
+		out = append(out, r)
+	}
+	return out
+}

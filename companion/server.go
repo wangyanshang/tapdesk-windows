@@ -134,7 +134,10 @@ type ServerConfig struct {
 	AllowLoopbackFileForTests bool // MUST remain false in production (Layer 3 5G relay block)
 }
 
-const adeEventQueueSize = 128
+const (
+	adeEventQueueSize    = 128
+	adeCriticalQueueSize = 64
+)
 
 type queuedADEFrame struct {
 	framed []byte
@@ -146,7 +149,9 @@ type connSession struct {
 	subscribed atomic.Bool
 
 	eventMu     sync.Mutex
-	eventCh     chan queuedADEFrame
+	critCh      chan queuedADEFrame
+	logCh       chan queuedADEFrame
+	stopCh      chan struct{}
 	eventClosed bool
 	eventWG     sync.WaitGroup
 }
@@ -166,39 +171,72 @@ func (cs *connSession) writeFrame(framed []byte) error {
 func (cs *connSession) startEventWriter() {
 	cs.eventMu.Lock()
 	defer cs.eventMu.Unlock()
-	if cs.eventClosed || cs.eventCh != nil {
+	if cs.eventClosed || cs.stopCh != nil {
 		return
 	}
-	ch := make(chan queuedADEFrame, adeEventQueueSize)
-	cs.eventCh = ch
+	critCh := make(chan queuedADEFrame, adeCriticalQueueSize)
+	logCh := make(chan queuedADEFrame, adeEventQueueSize)
+	stopCh := make(chan struct{})
+	cs.critCh = critCh
+	cs.logCh = logCh
+	cs.stopCh = stopCh
 	cs.eventWG.Add(1)
 	go func() {
 		defer cs.eventWG.Done()
-		for item := range ch {
-			if err := cs.writeFrame(item.framed); err != nil {
-				_ = cs.conn.Close()
+		for {
+			select {
+			case <-stopCh:
 				return
+			default:
+			}
+			// Always prioritize critical state/guard/approval events over droppable log bursts.
+			select {
+			case item := <-critCh:
+				if err := cs.writeFrame(item.framed); err != nil {
+					_ = cs.conn.Close()
+					return
+				}
+				continue
+			default:
+			}
+			select {
+			case <-stopCh:
+				return
+			case item := <-critCh:
+				if err := cs.writeFrame(item.framed); err != nil {
+					_ = cs.conn.Close()
+					return
+				}
+			case item := <-logCh:
+				if err := cs.writeFrame(item.framed); err != nil {
+					_ = cs.conn.Close()
+					return
+				}
 			}
 		}
 	}()
 }
 
-// enqueueEvent delivers an encrypted push frame asynchronously into the subscriber's bounded queue
-// so a stalled or dead client can never block readPipe or other healthy subscribers.
+// enqueueEvent delivers an encrypted push frame asynchronously into the subscriber's bounded
+// two-lane queue (dedicated critical lane + droppable log lane) so a log_append burst can never
+// evict a healthy subscriber and a stalled subscriber can never block readPipe or other subscribers.
 func (cs *connSession) enqueueEvent(framed []byte, droppable bool) {
 	cs.eventMu.Lock()
-	if cs.eventClosed || cs.eventCh == nil {
+	if cs.eventClosed || cs.stopCh == nil {
 		cs.eventMu.Unlock()
 		return
 	}
-	ch := cs.eventCh
+	target := cs.critCh
+	if droppable {
+		target = cs.logCh
+	}
+	cs.eventMu.Unlock()
+
 	select {
-	case ch <- queuedADEFrame{framed: framed}:
-		cs.eventMu.Unlock()
+	case target <- queuedADEFrame{framed: framed}:
 		return
 	default:
-		// Queue full: drop non-critical streaming log frames; evict stalled subscriber on critical event overflow.
-		cs.eventMu.Unlock()
+		// Queue full: drop non-critical streaming log frames; evict stalled subscriber on critical lane overflow.
 		if !droppable {
 			_ = cs.conn.Close()
 		}
@@ -212,11 +250,13 @@ func (cs *connSession) closeEventWriter() {
 		return
 	}
 	cs.eventClosed = true
-	ch := cs.eventCh
-	cs.eventCh = nil
+	stopCh := cs.stopCh
+	cs.stopCh = nil
+	cs.critCh = nil
+	cs.logCh = nil
 	cs.eventMu.Unlock()
-	if ch != nil {
-		close(ch)
+	if stopCh != nil {
+		close(stopCh)
 		cs.eventWG.Wait()
 	}
 }

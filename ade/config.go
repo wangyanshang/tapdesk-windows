@@ -12,8 +12,8 @@ import (
 	"sync"
 )
 
-// HelperVersion is injected via -ldflags or defaults to 1.1.1.
-var HelperVersion = "1.1.1"
+// HelperVersion is injected via -ldflags or defaults to 1.1.2.
+var HelperVersion = "1.1.2"
 
 const (
 	ConfigFileName  = "agent-config.json"

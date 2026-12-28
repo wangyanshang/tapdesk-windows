@@ -2,8 +2,8 @@ package ui
 
 import "fmt"
 
-// AppVersion is injectable via -ldflags "-X mactap-windows/ui.AppVersion=1.1.1".
-var AppVersion = "1.1.1"
+// AppVersion is injectable via -ldflags "-X mactap-windows/ui.AppVersion=1.1.2".
+var AppVersion = "1.1.2"
 
 // Locale identifies the UI display language.
 type Locale string
@@ -85,7 +85,7 @@ func (s Strings) FormatMenuAgentStatus(ready bool, cliCount int) string {
 func StringsFor(locale Locale) Strings {
 	ver := AppVersion
 	if ver == "" {
-		ver = "1.1.1"
+		ver = "1.1.2"
 	}
 	if locale == LocaleZH {
 		return Strings{

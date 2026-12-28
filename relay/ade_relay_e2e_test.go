@@ -10,8 +10,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,7 +35,9 @@ func TestMT3ERelayADEMultiplexingE2E(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 
 	var relayMu sync.Mutex
+	var hostCtrlWriteMu sync.Mutex
 	var hostCtrlWS *websocket.Conn
+	var nextSessionID atomic.Int64
 	pendingTunnels := make(map[string]chan *websocket.Conn)
 
 	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -48,10 +52,12 @@ func TestMT3ERelayADEMultiplexingE2E(t *testing.T) {
 				_ = c.Close()
 				return
 			}
-			_ = c.WriteJSON(relayEnvelope{Type: "host.registered", OK: true, TTLSec: 75})
+			hostCtrlWriteMu.Lock()
 			relayMu.Lock()
 			hostCtrlWS = c
 			relayMu.Unlock()
+			_ = c.WriteJSON(relayEnvelope{Type: "host.registered", OK: true, TTLSec: 75})
+			hostCtrlWriteMu.Unlock()
 			for {
 				if _, _, err := c.ReadMessage(); err != nil {
 					return
@@ -66,7 +72,7 @@ func TestMT3ERelayADEMultiplexingE2E(t *testing.T) {
 				return
 			}
 			if role == "client" {
-				sid := "sess-" + time.Now().Format("150405.000000000")
+				sid := "sess-" + strconv.FormatInt(nextSessionID.Add(1), 10)
 				ch := make(chan *websocket.Conn, 1)
 				relayMu.Lock()
 				pendingTunnels[sid] = ch
@@ -76,7 +82,9 @@ func TestMT3ERelayADEMultiplexingE2E(t *testing.T) {
 					_ = c.Close()
 					return
 				}
+				hostCtrlWriteMu.Lock()
 				_ = hc.WriteJSON(relayEnvelope{Type: "host.tunnel_incoming", SessionID: sid, Target: target})
+				hostCtrlWriteMu.Unlock()
 				select {
 				case hostWS := <-ch:
 					_ = c.WriteJSON(relayEnvelope{Type: "tunnel.ready", OK: true})
@@ -147,8 +155,10 @@ func TestMT3ERelayADEMultiplexingE2E(t *testing.T) {
 	_, _ = rand.Read(sharedKey)
 
 	compSrv, err := companion.NewServer(companion.ServerConfig{
-		SharedKey: sharedKey,
-		ADE:       eng,
+		SharedKey:   sharedKey,
+		ADE:         eng,
+		AppSwitcher: companion.NewStubAppSwitcher(),
+		Clipboard:   companion.NewClipboardService(companion.NewMemoryClipboardBackend(), "win-host-relay"),
 	})
 	if err != nil {
 		t.Fatal(err)

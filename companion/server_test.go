@@ -80,13 +80,14 @@ func TestCompanionStatusClipboardAppsAndMTF1Security(t *testing.T) {
 		t.Fatalf("DefaultDownloadsDir() = %q, want suffix Downloads/TapDesk", defDir)
 	}
 	fileSvc := NewFileTransferService(dlDir)
-	clipSvc := NewClipboardService(NewPlatformClipboardBackend(), "win-host-1")
+	clipSvc := NewClipboardService(NewMemoryClipboardBackend(), "win-host-1")
 
 	// 1. Test production server with Layer-3 loopback MTF1 BLOCK enabled (AllowLoopbackFileForTests=false)
 	prodSrv, err := NewServer(ServerConfig{
 		SharedKey:    key,
 		Clipboard:    clipSvc,
 		FileTransfer: fileSvc,
+		AppSwitcher:  NewStubAppSwitcher(),
 		StatusProvider: func() CompanionStatus {
 			return CompanionStatus{
 				Platform:             "windows",
@@ -114,7 +115,7 @@ func TestCompanionStatusClipboardAppsAndMTF1Security(t *testing.T) {
 	defer prodSrv.Close()
 	prodAddr := fmt.Sprintf("127.0.0.1:%d", prodPort)
 
-	// 1a. Verify status JSON contains pinned "platform":"windows", "rfbPort", "version":"1.1.1", screenSharingEnabled:true
+	// 1a. Verify status JSON contains pinned "platform":"windows", "rfbPort", "version":"1.1.2", screenSharingEnabled:true
 	nowTS := time.Now().Unix()
 	stResp := sendControlReq(t, prodAddr, key, CompanionRequest{V: 2, ID: "req-status-1", TS: nowTS, Op: "status"})
 	if !stResp.OK || stResp.Status == nil {

@@ -68,6 +68,8 @@ func TestCompanionServerADEMultiplexingPushConcurrencyAndWindowsFocus(t *testing
 	srv, err := NewServer(ServerConfig{
 		SharedKey:                 key,
 		ADE:                       eng,
+		AppSwitcher:               NewStubAppSwitcher(),
+		Clipboard:                 NewClipboardService(NewMemoryClipboardBackend(), "win-host-ade"),
 		FileTransfer:              NewFileTransferService(filepath.Join(t.TempDir(), "TapDesk")),
 		AllowLoopbackFileForTests: true,
 	})
@@ -81,7 +83,7 @@ func TestCompanionServerADEMultiplexingPushConcurrencyAndWindowsFocus(t *testing
 	defer srv.Close()
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 
-	// 1. Verify status advertises ade.v1 + windows.focus.v1 and version 1.1.1
+	// 1. Verify status advertises ade.v1 + windows.focus.v1 and version 1.1.2
 	nowTS := time.Now().Unix()
 	stResp := sendControlReq(t, addr, key, CompanionRequest{V: 2, ID: "st-ade-1", TS: nowTS, Op: "status"})
 	if !stResp.OK || stResp.Status == nil {
@@ -367,28 +369,36 @@ func TestBroadcastADEEventStalledSubscriberDoesNotBlockHealthySubscriber(t *test
 
 	stalledConn := dialAndSub("sub-stalled")
 	defer stalledConn.Close()
+	if tcp, ok := stalledConn.(*net.TCPConn); ok {
+		_ = tcp.SetReadBuffer(4096)
+	}
 	healthyConn := dialAndSub("sub-healthy")
 	defer healthyConn.Close()
 
 	// Healthy reader continuously drains events and signals when it sees the marker event.
 	gotMarker := make(chan struct{}, 1)
+	readErrCh := make(chan error, 1)
 	go func() {
 		for {
 			_ = healthyConn.SetReadDeadline(time.Now().Add(4 * time.Second))
 			var hdr [4]byte
 			if _, err := io.ReadFull(healthyConn, hdr[:]); err != nil {
+				readErrCh <- err
 				return
 			}
 			n, err := ParseFrameLength(hdr[:])
 			if err != nil {
+				readErrCh <- err
 				return
 			}
 			enc := make([]byte, n)
 			if _, err := io.ReadFull(healthyConn, enc); err != nil {
+				readErrCh <- err
 				return
 			}
 			pt, err := OpenPayload(enc, key)
 			if err != nil {
+				readErrCh <- err
 				return
 			}
 			var resp CompanionResponse
@@ -403,6 +413,8 @@ func TestBroadcastADEEventStalledSubscriberDoesNotBlockHealthySubscriber(t *test
 	}()
 
 	// Flood 300 large log_append frames (exceeding adeEventQueueSize=128) while stalledConn never reads.
+	// With the two-lane priority queue, droppable log_append overflows never evict healthyConn and
+	// keepalive_changed is delivered immediately via the dedicated critical lane.
 	bigChunk := strings.Repeat("X", 4096)
 	start := time.Now()
 	for i := 0; i < 300; i++ {
@@ -423,6 +435,8 @@ func TestBroadcastADEEventStalledSubscriberDoesNotBlockHealthySubscriber(t *test
 
 	select {
 	case <-gotMarker:
+	case err := <-readErrCh:
+		t.Fatalf("healthy subscriber read error before receiving keepalive_changed: %v", err)
 	case <-time.After(3 * time.Second):
 		t.Fatal("healthy subscriber did not receive keepalive_changed while another subscriber was stalled")
 	}

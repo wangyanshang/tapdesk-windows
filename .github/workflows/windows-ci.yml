@@ -58,7 +58,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
 
-          $version = "1.1.1"
+          $version = "1.1.2"
           $ldflags = "-s -w -H=windowsgui -X mactap-windows/companion.CompanionVersion=$version -X mactap-windows/ade.HelperVersion=$version -X mactap-windows/ui.AppVersion=$version"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
 

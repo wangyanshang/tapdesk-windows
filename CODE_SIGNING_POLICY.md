@@ -5,7 +5,7 @@
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
 > **Current Status:** *Application submitted / pending approval.*
-> Prebuilt Windows release binaries (`v1.1.1-experimental`) are currently distributed unsigned alongside verifiable `SHA256SUMS.txt` digests built exclusively on official GitHub-hosted `windows-latest` runners. Automated Authenticode signing through SignPath will be enabled for official GitHub Release assets immediately upon approval by SignPath Foundation.
+> Prebuilt Windows release binaries (`v1.1.2-experimental`) are currently distributed unsigned alongside verifiable `SHA256SUMS.txt` digests built exclusively on official GitHub-hosted `windows-latest` runners. Automated Authenticode signing through SignPath will be enabled for official GitHub Release assets immediately upon approval by SignPath Foundation.
 
 ## Signing Scope
 

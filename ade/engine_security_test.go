@@ -1,8 +1,10 @@
 package ade
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -307,10 +309,22 @@ done
 		t.Fatal("expected keepalive backend active=false")
 	}
 
-	// 2. Attach real interactive session via /bin/sh + mock script and verify:
+	// 2. Attach real interactive session (via /bin/sh on Unix or self-invoked Go test helper on Windows) and verify:
 	// - CLI option injection on resumeId blocked (ClaudeDriver)
 	// - Server-side 2KB approval context guard (even with spoofed benign client context!)
 	// - Two-part split bypass in ade.pty.write blocked!
+	claudeBin := "/bin/cat"
+	customCmd := "/bin/sh " + mockScript
+	if runtime.GOOS == "windows" {
+		testExe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable failed: %v", err)
+		}
+		t.Setenv("TAPDESK_ADE_MOCK_AGENT", "1")
+		claudeBin = testExe
+		customCmd = quoteCustomCmdArg(testExe) + " -test.run=TestHelperMockAgentProcess"
+	}
+
 	var liveEng *Engine
 	emitLive := func(ev DriverEvent) {
 		if liveEng != nil {
@@ -321,7 +335,7 @@ done
 		Store:        store,
 		Keepalive:    NewKeepaliveManager(&fakeKeepaliveBackend{}),
 		Launcher:     launcher,
-		ClaudeDriver: NewClaudeDriver("/bin/cat", emitLive),
+		ClaudeDriver: NewClaudeDriver(claudeBin, emitLive),
 		OrcaDriver:   NewOrcaDriver("/nonexistent/orca", nil),
 	})
 	if err != nil {
@@ -340,12 +354,12 @@ done
 		t.Fatalf("leading-dash resumeId must be rejected: %+v", badResume)
 	}
 
-	// Start real interactive session via CustomDriver invoking /bin/sh <mockScript> directly (no shell-c wrapper)
+	// Start real interactive session via CustomDriver directly (no shell-c wrapper)
 	startResp := liveEng.SafeDispatch(ctx, Request{
 		ID:       "start-1",
 		ClientID: "cli-1",
 		Method:   "ade.session.start",
-		Params:   json.RawMessage(`{"driver":"custom","workdir":` + mustJSON(projDir) + `,"customCmd":` + mustJSON("/bin/sh "+mockScript) + `,"title":"Win ADE Test"}`),
+		Params:   json.RawMessage(`{"driver":"custom","workdir":` + mustJSON(projDir) + `,"customCmd":` + mustJSON(customCmd) + `,"title":"Win ADE Test"}`),
 	})
 	if !startResp.OK {
 		t.Fatalf("ade.session.start failed: %+v", startResp)
@@ -554,6 +568,67 @@ func TestSourceTreeZeroLocalPathsOrSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestHelperMockAgentProcess(t *testing.T) {
+	if os.Getenv("TAPDESK_ADE_MOCK_AGENT") != "1" {
+		return
+	}
+	fmt.Println("READY:agent")
+	scanner := bufio.NewScanner(os.Stdin)
+	for scanner.Scan() {
+		line := scanner.Text()
+		fmt.Printf("ECHO:%s\n", line)
+		if line == "trigger-win-risk" {
+			fmt.Println(`Execute Remove-Item C:\danger -Recurse -Force ? [y/n]`)
+		}
+	}
+	os.Exit(0)
+}
+
+func TestQuoteCustomCmdArgRoundTrip(t *testing.T) {
+	winExe := `C:\Program Files\TapDesk Test\ade.test.exe`
+	cmdLine := quoteCustomCmdArg(winExe) + " -test.run=TestHelperMockAgentProcess"
+	parts, err := splitCommandArgv(cmdLine)
+	if err != nil {
+		t.Fatalf("splitCommandArgv failed: %v", err)
+	}
+	if len(parts) != 2 || parts[0] != winExe || parts[1] != "-test.run=TestHelperMockAgentProcess" {
+		t.Fatalf("unexpected argv round-trip: %#v", parts)
+	}
+	if m, risky := InspectCommand(cmdLine); risky {
+		t.Fatalf("safe helper command unexpectedly flagged by guard: %+v", m)
+	}
+
+	// Verify the self-invoked mock agent subprocess responds identically across platforms.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable failed: %v", err)
+	}
+	cmd := exec.Command(exe, "-test.run=TestHelperMockAgentProcess")
+	cmd.Env = append(os.Environ(), "TAPDESK_ADE_MOCK_AGENT=1")
+	cmd.Stdin = strings.NewReader("trigger-win-risk\nsafe-after-ctrl-u\n")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("mock agent helper subprocess failed: %v (%s)", err, string(out))
+	}
+	outStr := string(out)
+	for _, want := range []string{
+		"READY:agent",
+		"ECHO:trigger-win-risk",
+		`Execute Remove-Item C:\danger -Recurse -Force ? [y/n]`,
+		"ECHO:safe-after-ctrl-u",
+	} {
+		if !strings.Contains(outStr, want) {
+			t.Fatalf("mock agent output missing %q: %q", want, outStr)
+		}
+	}
+}
+
+func quoteCustomCmdArg(s string) string {
+	escaped := strings.ReplaceAll(s, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+	return `"` + escaped + `"`
 }
 
 func mustJSON(s string) string {

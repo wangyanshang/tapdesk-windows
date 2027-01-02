@@ -3,17 +3,22 @@ package relay
 import (
 	"bytes"
 	"compress/zlib"
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -173,6 +178,219 @@ func TestHostClientDefaultURLAndSetBaseURLReconnect(t *testing.T) {
 	}
 	if got, _ := seenRegB.Load().(string); got != wantHostID {
 		t.Fatalf("host.register hostId not uppercased on relay B: got %q, want %q", got, wantHostID)
+	}
+}
+
+func TestHostClientInstantSetBaseURLDuringBlockedDialAndBackoff(t *testing.T) {
+	var hitsGood atomic.Int32
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	goodRelay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		var reg hostOutboundMsg
+		if err := c.ReadJSON(&reg); err != nil || reg.Type != "host.register" {
+			return
+		}
+		hitsGood.Add(1)
+		_ = c.WriteJSON(relayEnvelope{Type: "host.registered", OK: true, TTLSec: 75})
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer goodRelay.Close()
+
+	// Part 1: Blocked in-flight TCP dial (accepts connection, never sends HTTP response).
+	stalledLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen stalled: %v", err)
+	}
+	defer stalledLn.Close()
+	acceptedCh := make(chan struct{}, 1)
+	go func() {
+		conn, err := stalledLn.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		select {
+		case acceptedCh <- struct{}{}:
+		default:
+		}
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	hc1 := NewHostClient(HostClientConfig{
+		BaseURL:          "http://" + stalledLn.Addr().String() + "/",
+		HostID:           "11111111-2222-3333-4444-555555555555",
+		SharedKey:        key,
+		CompanionVersion: companion.CompanionVersion,
+		Logf:             func(string, ...any) {},
+	})
+	hc1.Start()
+	defer hc1.Stop()
+
+	select {
+	case <-acceptedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("stalled listener never received dial attempt")
+	}
+
+	switchStart := time.Now()
+	hc1.SetBaseURL(goodRelay.URL + "/")
+	deadline := time.Now().Add(1 * time.Second)
+	for hitsGood.Load() < 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("SetBaseURL during blocked dial did not connect within 1s (elapsed=%v)", time.Since(switchStart))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	hc1.Stop()
+
+	// Part 2: Backoff sleep (HTTP 503 forces immediate dial failure -> >= 2s backoff after 2nd attempt).
+	var failHits atomic.Int32
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		failHits.Add(1)
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+	}))
+	defer failSrv.Close()
+
+	hc2 := NewHostClient(HostClientConfig{
+		BaseURL:          failSrv.URL + "/",
+		HostID:           "11111111-2222-3333-4444-555555555555",
+		SharedKey:        key,
+		CompanionVersion: companion.CompanionVersion,
+		Logf:             func(string, ...any) {},
+	})
+	hc2.Start()
+	defer hc2.Stop()
+
+	deadline = time.Now().Add(4 * time.Second)
+	for failHits.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("expected >= 2 fast 503 attempts before backoff check, got %d", failHits.Load())
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	// Allow runLoop to enter the 2s backoff sleep timer.
+	time.Sleep(100 * time.Millisecond)
+
+	before := hitsGood.Load()
+	switchStart = time.Now()
+	hc2.SetBaseURL(goodRelay.URL + "/")
+	deadline = time.Now().Add(1 * time.Second)
+	for hitsGood.Load() <= before {
+		if time.Now().After(deadline) {
+			t.Fatalf("SetBaseURL during backoff sleep did not connect within 1s (elapsed=%v)", time.Since(switchStart))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestHostClientDialErrorLoggingRedactedAndRateLimited(t *testing.T) {
+	redacted := RedactURLForLog("wss://user:pass@relay.example.com/ws/host?auth=SECRET_AUTH&token=SECRET_TOK&hostId=ABC#frag")
+	if redacted != "wss://relay.example.com/ws/host" {
+		t.Fatalf("RedactURLForLog = %q, want wss://relay.example.com/ws/host", redacted)
+	}
+	sanErr := sanitizeDialError(errors.New("dial failed for wss://u:p@relay.example.com/ws/tunnel?auth=SECRET_AUTH&token=SECRET_TOK&role=host secret=TOP_SECRET"))
+	for _, leak := range []string{"SECRET_AUTH", "SECRET_TOK", "TOP_SECRET", "u:p@"} {
+		if strings.Contains(sanErr, leak) {
+			t.Fatalf("sanitizeDialError leaked %q in %q", leak, sanErr)
+		}
+	}
+	if !strings.Contains(sanErr, "wss://relay.example.com/ws/tunnel") {
+		t.Fatalf("sanitizeDialError dropped safe endpoint in %q", sanErr)
+	}
+
+	var logMu sync.Mutex
+	var logs []string
+	var hits atomic.Int32
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "blocked", http.StatusBadGateway)
+	}))
+	defer failSrv.Close()
+
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	hc := NewHostClient(HostClientConfig{
+		BaseURL:         failSrv.URL + "/?auth=NEVER_LOG_ME&token=NO_TOKEN",
+		HostID:          "11111111-2222-3333-4444-555555555555",
+		SharedKey:       key,
+		DialLogInterval: 5 * time.Second,
+		Logf: func(format string, args ...any) {
+			logMu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			logMu.Unlock()
+		},
+	})
+	hc.Start()
+	defer hc.Stop()
+
+	// Wait for >= 2 dial failures so rate-limiting suppresses the 2nd log line.
+	deadline := time.Now().Add(4 * time.Second)
+	for hits.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("expected >= 2 failed dial attempts, got %d", hits.Load())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	logMu.Lock()
+	defer logMu.Unlock()
+	if len(logs) != 1 {
+		t.Fatalf("expected rate-limited dial log count = 1, got %d: %v", len(logs), logs)
+	}
+	for _, leak := range []string{"NEVER_LOG_ME", "NO_TOKEN", "hostId="} {
+		if strings.Contains(logs[0], leak) {
+			t.Fatalf("dial log leaked %q: %q", leak, logs[0])
+		}
+	}
+	if !strings.Contains(logs[0], "dial failed kind=control") {
+		t.Fatalf("unexpected dial log message: %q", logs[0])
+	}
+}
+
+func TestHostClientProxyWiring(t *testing.T) {
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	hc := NewHostClient(HostClientConfig{
+		BaseURL:   DefaultRelayBaseURL,
+		HostID:    "11111111-2222-3333-4444-555555555555",
+		SharedKey: key,
+		Logf:      func(string, ...any) {},
+	})
+	if hc.dialer == nil || hc.dialer.Proxy == nil {
+		t.Fatalf("expected websocket dialer Proxy to be wired to http.ProxyFromEnvironment")
+	}
+	gotPtr := reflect.ValueOf(hc.dialer.Proxy).Pointer()
+	wantPtr := reflect.ValueOf(http.ProxyFromEnvironment).Pointer()
+	if gotPtr != wantPtr {
+		t.Fatalf("dialer.Proxy pointer mismatch: got %x, want http.ProxyFromEnvironment %x", gotPtr, wantPtr)
+	}
+
+	// Verify the dialer actively routes WS handshakes through a configured HTTP proxy.
+	var proxied atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxied.Add(1)
+		http.Error(w, "proxy observed", http.StatusBadGateway)
+	}))
+	defer proxySrv.Close()
+	proxyURL, _ := url.Parse(proxySrv.URL)
+	hc.dialer.Proxy = http.ProxyURL(proxyURL)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _, _ = hc.dialer.DialContext(ctx, "ws://example.invalid/ws/host", nil)
+	if proxied.Load() == 0 {
+		t.Fatalf("expected dialer to send request through configured proxy")
 	}
 }
 

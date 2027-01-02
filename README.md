@@ -1,8 +1,8 @@
-# TapDesk Windows Companion (`v1.1.2`)
+# TapDesk Windows Companion (`v1.1.3`)
 
 Pure-Go Windows companion host for [TapDesk](https://wangyanshang.github.io/tapdesk/) — low-latency remote desktop, bidirectional clipboard, LAN file drop, window focus, and an embedded `ade.v1` AI Agent Cockpit in a single self-contained user-mode executable (`CGO_ENABLED=0`, zero WebView2, zero external runtime, zero extra helper binary).
 
-> **Release & Code Signing Status (`v1.1.2-experimental`):**
+> **Release & Code Signing Status (`v1.1.3-experimental`):**
 > Prebuilt Windows binaries are currently **experimental and unsigned** while our free open-source code signing application with [SignPath Foundation](https://signpath.org/) is under review. Every official binary is built publicly from this repository on GitHub-hosted `windows-latest` runners with published SHA-256 checksums. See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for current status and provenance guarantees.
 
 ## Key Features
@@ -25,7 +25,7 @@ Until SignPath Foundation code signing is active on official releases, Windows D
 
 1. **Verify SHA-256 Checksum** against the `SHA256SUMS.txt` attached to the GitHub Release (in PowerShell):
    ```powershell
-   Get-FileHash .\TapDesk-Windows-1.1.2-amd64.exe -Algorithm SHA256
+   Get-FileHash .\TapDesk-Windows-1.1.3-amd64.exe -Algorithm SHA256
    ```
 2. **Launch past SmartScreen (2 steps)**:
    - Click **More info** (*更多信息*) on the SmartScreen dialog.
@@ -62,7 +62,7 @@ GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go vet ./...
 MACTAP_SKIP_LIVE_RELAY=1 go test -race -count=1 ./...
 
 # 3. Cross-compile reproducible Windows GUI binaries (amd64 & arm64)
-VERSION=1.1.2
+VERSION=1.1.3
 LDFLAGS="-s -w -H=windowsgui -X mactap-windows/companion.CompanionVersion=${VERSION} -X mactap-windows/ade.HelperVersion=${VERSION} -X mactap-windows/ui.AppVersion=${VERSION}"
 
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="$LDFLAGS" -o dist/TapDesk-Windows-${VERSION}-amd64.exe ./cmd/mactap-windows

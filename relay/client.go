@@ -3,9 +3,13 @@ package relay
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net"
+	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -62,9 +66,11 @@ type HostClientConfig struct {
 	IPv6Provider         func() []string
 	RFBPortProvider      func() uint16
 	CompanionPortProvider func() uint16
-	HandlePairingRequest func(req pairing.PairingCodeRequest, peerIP string) pairing.PairingCodeResponse
-	OnStateChange        func(connected bool)
-	HeartbeatInterval    time.Duration
+	HandlePairingRequest  func(req pairing.PairingCodeRequest, peerIP string) pairing.PairingCodeResponse
+	OnStateChange         func(connected bool)
+	Logf                  func(format string, args ...any)
+	DialLogInterval       time.Duration
+	HeartbeatInterval     time.Duration
 }
 
 type hostOutboundMsg struct {
@@ -89,16 +95,113 @@ type relayEnvelope struct {
 
 // HostClient maintains persistent /ws/host signaling, cloud MTP2 pairing, and MT3E E2EE tunnels.
 type HostClient struct {
-	cfg     HostClientConfig
-	dialer  *websocket.Dialer
+	cfg         HostClientConfig
+	dialer      *websocket.Dialer
+	reconnectCh chan struct{}
 
-	mu        sync.Mutex
-	ctx       context.Context
-	cancel    context.CancelFunc
-	ctrlConn  *websocket.Conn
-	ctrlWrite sync.Mutex
-	connected bool
-	wg        sync.WaitGroup
+	mu                 sync.Mutex
+	ctx                context.Context
+	cancel             context.CancelFunc
+	attemptCancel      context.CancelFunc
+	urlGen             uint64
+	ctrlConn           *websocket.Conn
+	ctrlWrite          sync.Mutex
+	connected          bool
+	lastDialLogAt      time.Time
+	lastDialLogURL     string
+	suppressedDialLogs int
+	wg                 sync.WaitGroup
+}
+
+var (
+	embeddedURLRe     = regexp.MustCompile(`(?i)\b(?:wss?|https?)://[^\s"'<>]+`)
+	sensitiveKVLogRe  = regexp.MustCompile(`(?i)\b(auth|hostauthtoken|token|secret|password|passcode|sharedkey|key|session|slot)=([^\s&"'<>]+)`)
+)
+
+// RedactURLForLog strips userinfo, query parameters, and fragments from a relay URL for safe logging.
+func RedactURLForLog(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return "<empty-relay-url>"
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "<invalid-relay-url>"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
+func sanitizeDialError(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := embeddedURLRe.ReplaceAllStringFunc(err.Error(), RedactURLForLog)
+	s = sensitiveKVLogRe.ReplaceAllString(s, "${1}=[REDACTED]")
+	return s
+}
+
+func (c *HostClient) logf(format string, args ...any) {
+	if c.cfg.Logf != nil {
+		c.cfg.Logf(format, args...)
+	}
+}
+
+func (c *HostClient) resetDialLogState() {
+	c.mu.Lock()
+	c.lastDialLogAt = time.Time{}
+	c.lastDialLogURL = ""
+	c.suppressedDialLogs = 0
+	c.mu.Unlock()
+}
+
+func (c *HostClient) logDialError(kind, rawURL string, err error) {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	safeURL := RedactURLForLog(rawURL)
+	safeErr := sanitizeDialError(err)
+	now := time.Now()
+
+	c.mu.Lock()
+	interval := c.cfg.DialLogInterval
+	if interval <= 0 {
+		interval = 60 * time.Second
+	}
+	if safeURL == c.lastDialLogURL && !c.lastDialLogAt.IsZero() && now.Sub(c.lastDialLogAt) < interval {
+		c.suppressedDialLogs++
+		c.mu.Unlock()
+		return
+	}
+	suppressed := c.suppressedDialLogs
+	c.lastDialLogAt = now
+	c.lastDialLogURL = safeURL
+	c.suppressedDialLogs = 0
+	c.mu.Unlock()
+
+	if suppressed > 0 {
+		c.logf("relay: dial failed kind=%s url=%s suppressed=%d err=%s", kind, safeURL, suppressed, safeErr)
+		return
+	}
+	c.logf("relay: dial failed kind=%s url=%s err=%s", kind, safeURL, safeErr)
+}
+
+func (c *HostClient) currentURLGen() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.urlGen
+}
+
+func (c *HostClient) drainReconnectCh() {
+	for {
+		select {
+		case <-c.reconnectCh:
+		default:
+			return
+		}
+	}
 }
 
 func normalizeHostID(id string) string {
@@ -116,9 +219,17 @@ func NewHostClient(cfg HostClientConfig) *HostClient {
 	if cfg.HeartbeatInterval <= 0 {
 		cfg.HeartbeatInterval = 25 * time.Second
 	}
+	if cfg.DialLogInterval <= 0 {
+		cfg.DialLogInterval = 60 * time.Second
+	}
+	if cfg.Logf == nil {
+		cfg.Logf = log.Printf
+	}
 	return &HostClient{
-		cfg: cfg,
+		cfg:         cfg,
+		reconnectCh: make(chan struct{}, 1),
 		dialer: &websocket.Dialer{
+			Proxy:            http.ProxyFromEnvironment,
 			HandshakeTimeout: 12 * time.Second,
 			ReadBufferSize:   32 * 1024,
 			WriteBufferSize:  32 * 1024,
@@ -147,12 +258,17 @@ func (c *HostClient) Stop() {
 	c.mu.Lock()
 	cancel := c.cancel
 	c.cancel = nil
+	attemptCancel := c.attemptCancel
+	c.attemptCancel = nil
 	conn := c.ctrlConn
 	c.ctrlConn = nil
 	wasConn := c.connected
 	c.connected = false
 	c.mu.Unlock()
 
+	if attemptCancel != nil {
+		attemptCancel()
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -181,7 +297,8 @@ func (c *HostClient) BaseURL() string {
 	return c.cfg.BaseURL
 }
 
-// SetBaseURL updates the relay base URL and triggers an immediate reconnect if changed.
+// SetBaseURL updates the relay base URL, cancels any in-flight dial, wakes backoff sleep,
+// and triggers an immediate reconnect if changed.
 func (c *HostClient) SetBaseURL(newBaseURL string) {
 	trimmed := strings.TrimSpace(newBaseURL)
 	if trimmed == "" {
@@ -193,14 +310,28 @@ func (c *HostClient) SetBaseURL(newBaseURL string) {
 		return
 	}
 	c.cfg.BaseURL = trimmed
+	c.urlGen++
+	c.lastDialLogAt = time.Time{}
+	c.lastDialLogURL = ""
+	c.suppressedDialLogs = 0
+	attemptCancel := c.attemptCancel
 	conn := c.ctrlConn
 	c.mu.Unlock()
 
+	c.logf("relay: base URL changed url=%s", RedactURLForLog(trimmed))
+
+	if attemptCancel != nil {
+		attemptCancel()
+	}
 	if conn != nil {
 		_ = conn.WriteControl(websocket.CloseMessage,
 			websocket.FormatCloseMessage(websocket.CloseGoingAway, "relay_url_changed"),
-			time.Now().Add(2*time.Second))
+			time.Now().Add(250*time.Millisecond))
 		_ = conn.Close()
+	}
+	select {
+	case c.reconnectCh <- struct{}{}:
+	default:
 	}
 }
 
@@ -267,10 +398,16 @@ func (c *HostClient) runLoop(ctx context.Context) {
 	attempt := 0
 
 	for ctx.Err() == nil {
-		err := c.runOnce(ctx)
+		genBefore := c.currentURLGen()
+		err := c.runOnce(ctx, genBefore)
 		c.setConnected(false)
 		if ctx.Err() != nil {
 			return
+		}
+		if c.currentURLGen() != genBefore {
+			attempt = 0
+			c.drainReconnectCh()
+			continue
 		}
 		if err == nil {
 			attempt = 0
@@ -284,32 +421,69 @@ func (c *HostClient) runLoop(ctx context.Context) {
 		if idx >= len(backoffs) {
 			idx = len(backoffs) - 1
 		}
+		timer := time.NewTimer(backoffs[idx])
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(backoffs[idx]):
+		case <-c.reconnectCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			attempt = 0
+		case <-timer.C:
 		}
 	}
 }
 
-func (c *HostClient) runOnce(ctx context.Context) error {
+func (c *HostClient) runOnce(ctx context.Context, expectedGen uint64) error {
+	attemptCtx, attemptCancel := context.WithCancel(ctx)
+	defer attemptCancel()
+
+	c.mu.Lock()
+	if c.urlGen != expectedGen {
+		c.mu.Unlock()
+		return nil
+	}
+	baseURL := c.cfg.BaseURL
+	c.attemptCancel = attemptCancel
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		if c.urlGen == expectedGen {
+			c.attemptCancel = nil
+		}
+		c.mu.Unlock()
+	}()
+
 	hostID := normalizeHostID(c.cfg.HostID)
 	var q url.Values
 	if hostID != "" {
 		q = url.Values{}
 		q.Set("hostId", hostID)
 	}
-	wsURL, err := BuildWebSocketURL(c.BaseURL(), "ws/host", q)
+	wsURL, err := BuildWebSocketURL(baseURL, "ws/host", q)
 	if err != nil {
+		c.logDialError("control", baseURL, err)
 		return err
 	}
-	conn, _, err := c.dialer.DialContext(ctx, wsURL, nil)
+	conn, err := c.dialAttemptContext(attemptCtx, wsURL)
 	if err != nil {
+		if attemptCtx.Err() == nil && ctx.Err() == nil {
+			c.logDialError("control", wsURL, err)
+		}
 		return err
 	}
 	defer conn.Close()
 
 	c.mu.Lock()
+	if c.urlGen != expectedGen || attemptCtx.Err() != nil {
+		c.mu.Unlock()
+		return nil
+	}
 	c.ctrlConn = conn
 	c.mu.Unlock()
 	defer func() {
@@ -347,9 +521,10 @@ func (c *HostClient) runOnce(ctx context.Context) error {
 	if err := conn.ReadJSON(&regResp); err != nil || regResp.Type != "host.registered" || !regResp.OK {
 		return fmt.Errorf("relay: registration failed: %v", err)
 	}
+	c.resetDialLogState()
 	c.setConnected(true)
 
-	hbCtx, hbCancel := context.WithCancel(ctx)
+	hbCtx, hbCancel := context.WithCancel(attemptCtx)
 	defer hbCancel()
 	go func() {
 		ticker := time.NewTicker(c.cfg.HeartbeatInterval)
@@ -387,7 +562,7 @@ func (c *HostClient) runOnce(ctx context.Context) error {
 				c.wg.Add(1)
 				go func(sid string) {
 					defer c.wg.Done()
-					c.handleIncomingPair(ctx, sid)
+					c.handleIncomingPair(attemptCtx, sid)
 				}(env.SessionID)
 			}
 		case "host.tunnel_incoming":
@@ -395,11 +570,68 @@ func (c *HostClient) runOnce(ctx context.Context) error {
 				c.wg.Add(1)
 				go func(sid, target string) {
 					defer c.wg.Done()
-					c.handleIncomingTunnel(ctx, sid, target)
+					c.handleIncomingTunnel(attemptCtx, sid, target)
 				}(env.SessionID, env.Target)
 			}
 		}
 	}
+}
+
+func (c *HostClient) dialAttemptContext(attemptCtx context.Context, wsURL string) (*websocket.Conn, error) {
+	dialerCopy := *c.dialer
+	var dialConnMu sync.Mutex
+	var dialConn net.Conn
+	var dialFinished bool
+
+	baseDial := dialerCopy.NetDialContext
+	if baseDial == nil {
+		nd := &net.Dialer{Timeout: 12 * time.Second, KeepAlive: 30 * time.Second}
+		baseDial = nd.DialContext
+	}
+	dialerCopy.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := baseDial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		dialConnMu.Lock()
+		if attemptCtx.Err() != nil {
+			dialConnMu.Unlock()
+			_ = conn.Close()
+			return nil, attemptCtx.Err()
+		}
+		dialConn = conn
+		dialConnMu.Unlock()
+		return conn, nil
+	}
+
+	stopCancel := context.AfterFunc(attemptCtx, func() {
+		dialConnMu.Lock()
+		if dialFinished {
+			dialConnMu.Unlock()
+			return
+		}
+		conn := dialConn
+		dialConn = nil
+		dialConnMu.Unlock()
+		if conn != nil {
+			_ = conn.Close()
+		}
+	})
+
+	conn, _, err := dialerCopy.DialContext(attemptCtx, wsURL, nil)
+	dialConnMu.Lock()
+	dialFinished = true
+	dialConn = nil
+	dialConnMu.Unlock()
+	stopCancel()
+	if err != nil {
+		return nil, err
+	}
+	if attemptCtx.Err() != nil {
+		_ = conn.Close()
+		return nil, attemptCtx.Err()
+	}
+	return conn, nil
 }
 
 func (c *HostClient) handleIncomingPair(ctx context.Context, sessionID string) {
@@ -411,6 +643,9 @@ func (c *HostClient) handleIncomingPair(ctx context.Context, sessionID string) {
 	}
 	pairWS, _, err := c.dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
+		if ctx.Err() == nil {
+			c.logDialError("pair", wsURL, err)
+		}
 		return
 	}
 	defer pairWS.Close()
@@ -478,6 +713,9 @@ func (c *HostClient) handleIncomingTunnel(ctx context.Context, sessionID, target
 	}
 	tunWS, _, err := c.dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
+		if ctx.Err() == nil {
+			c.logDialError("tunnel", wsURL, err)
+		}
 		return
 	}
 	defer tunWS.Close()

@@ -127,6 +127,7 @@ type Server struct {
 	listener    net.Listener
 	port        uint16
 	conns       map[net.Conn]struct{}
+	rejectSem   chan struct{}
 	closed      bool
 	wg          sync.WaitGroup
 }
@@ -156,6 +157,7 @@ func NewServer(cfg Config) (*Server, error) {
 		cfg:         cfg,
 		rateLimiter: limiter,
 		conns:       make(map[net.Conn]struct{}),
+		rejectSem:   make(chan struct{}, 32),
 	}, nil
 }
 
@@ -240,7 +242,11 @@ func (s *Server) acceptLoop(ln net.Listener) {
 		rlKey, allowed, reason := s.rateLimiter.AcquirePreAuth(conn.RemoteAddr())
 		if !allowed {
 			s.logf("rfb: rate_limited peer=%s key=%s reason=%s", displayPeerIP(conn.RemoteAddr()), rlKey, reason)
-			_ = conn.Close()
+			var lockoutRem time.Duration
+			if reason == "locked_out" {
+				lockoutRem = s.rateLimiter.LockoutRemaining(conn.RemoteAddr())
+			}
+			s.sendRateLimitRejection(conn, formatRateLimitReason(reason, lockoutRem))
 			continue
 		}
 		if tcp, ok := conn.(*net.TCPConn); ok {
@@ -271,6 +277,68 @@ func (s *Server) acceptLoop(ln net.Listener) {
 			s.serveConn(c, key)
 		}(conn, rlKey)
 	}
+}
+
+func formatRateLimitReason(reason string, lockoutRem time.Duration) string {
+	switch reason {
+	case "locked_out":
+		mins := int((lockoutRem + time.Minute - 1) / time.Minute)
+		if mins < 1 {
+			mins = 1
+		}
+		return fmt.Sprintf("Too many attempts; try again in %dm", mins)
+	case "per_key_preauth_limit", "global_preauth_limit":
+		return "Too many concurrent connection attempts; try again shortly"
+	default:
+		return "Connection rate limited; try again shortly"
+	}
+}
+
+func buildRFBRejectionPacket(reason string) []byte {
+	pkt := make([]byte, len(ProtocolVersion)+1+4+len(reason))
+	copy(pkt[0:len(ProtocolVersion)], ProtocolVersion)
+	pkt[len(ProtocolVersion)] = 0 // SecurityType 0 = connection failed / invalid
+	binary.BigEndian.PutUint32(pkt[len(ProtocolVersion)+1:len(ProtocolVersion)+5], uint32(len(reason)))
+	copy(pkt[len(ProtocolVersion)+5:], reason)
+	return pkt
+}
+
+// sendRateLimitRejection writes a standard RFB 3.8 banner + SecurityType 0 + length-prefixed
+// reason string with a strict 1s write deadline before closing, avoiding a 0-byte TCP EOF.
+func (s *Server) sendRateLimitRejection(conn net.Conn, reason string) {
+	select {
+	case s.rejectSem <- struct{}{}:
+	default:
+		_ = conn.Close()
+		return
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		<-s.rejectSem
+		_ = conn.Close()
+		return
+	}
+	s.conns[conn] = struct{}{}
+	s.mu.Unlock()
+
+	pkt := buildRFBRejectionPacket(reason)
+	s.wg.Add(1)
+	go func(c net.Conn) {
+		defer s.wg.Done()
+		defer func() {
+			s.mu.Lock()
+			delete(s.conns, c)
+			s.mu.Unlock()
+			_ = c.Close()
+			<-s.rejectSem
+		}()
+		if tcp, ok := c.(*net.TCPConn); ok {
+			_ = tcp.SetNoDelay(true)
+		}
+		_ = c.SetWriteDeadline(time.Now().Add(1 * time.Second))
+		_, _ = c.Write(pkt)
+	}(conn)
 }
 
 type connSession struct {

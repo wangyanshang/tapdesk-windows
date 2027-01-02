@@ -301,16 +301,21 @@ func (l *AuthRateLimiter) RecordAuthSuccess(key string) {
 
 // IsLocked reports whether addr's bucket is currently locked out.
 func (l *AuthRateLimiter) IsLocked(addr net.Addr) bool {
+	return l.LockoutRemaining(addr) > 0
+}
+
+// LockoutRemaining returns the remaining lockout duration for addr's bucket, or 0 if not locked.
+func (l *AuthRateLimiter) LockoutRemaining(addr net.Addr) time.Duration {
 	now := l.cfg.Now()
 	key := RateLimitKey(addr)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	e, ok := l.entries[key]
-	if !ok {
-		return false
+	if !ok || e.lockedUntil.IsZero() || !now.Before(e.lockedUntil) {
+		return 0
 	}
-	return !e.lockedUntil.IsZero() && now.Before(e.lockedUntil)
+	return e.lockedUntil.Sub(now)
 }
 
 // EntryCount returns the current number of tracked buckets (always <= MaxTrackedKeys).

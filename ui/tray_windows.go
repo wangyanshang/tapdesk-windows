@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"mactap-windows/pairing"
@@ -20,51 +21,65 @@ var (
 	modShell32UI  = syscall.NewLazyDLL("shell32.dll")
 	modKernel32UI = syscall.NewLazyDLL("kernel32.dll")
 
-	procRegisterClassExW      = modUser32UI.NewProc("RegisterClassExW")
-	procCreateWindowExW       = modUser32UI.NewProc("CreateWindowExW")
-	procDefWindowProcW        = modUser32UI.NewProc("DefWindowProcW")
-	procShowWindowUI          = modUser32UI.NewProc("ShowWindow")
-	procUpdateWindow          = modUser32UI.NewProc("UpdateWindow")
-	procInvalidateRect        = modUser32UI.NewProc("InvalidateRect")
-	procGetMessageW           = modUser32UI.NewProc("GetMessageW")
-	procTranslateMessage      = modUser32UI.NewProc("TranslateMessage")
-	procDispatchMessageW      = modUser32UI.NewProc("DispatchMessageW")
-	procPostMessageW          = modUser32UI.NewProc("PostMessageW")
-	procPostQuitMessage       = modUser32UI.NewProc("PostQuitMessage")
-	procDestroyWindow         = modUser32UI.NewProc("DestroyWindow")
-	procSetForegroundWindowUI = modUser32UI.NewProc("SetForegroundWindow")
-	procCreatePopupMenu       = modUser32UI.NewProc("CreatePopupMenu")
-	procAppendMenuW           = modUser32UI.NewProc("AppendMenuW")
-	procTrackPopupMenu        = modUser32UI.NewProc("TrackPopupMenu")
-	procDestroyMenu           = modUser32UI.NewProc("DestroyMenu")
-	procGetCursorPos          = modUser32UI.NewProc("GetCursorPos")
-	procBeginPaint            = modUser32UI.NewProc("BeginPaint")
-	procEndPaint              = modUser32UI.NewProc("EndPaint")
-	procFillRect              = modUser32UI.NewProc("FillRect")
-	procDrawTextW             = modUser32UI.NewProc("DrawTextW")
-	procSetWindowTextW        = modUser32UI.NewProc("SetWindowTextW")
-	procGetWindowTextW        = modUser32UI.NewProc("GetWindowTextW")
-	procGetWindowTextLengthW  = modUser32UI.NewProc("GetWindowTextLengthW")
-	procGetDpiForWindow       = modUser32UI.NewProc("GetDpiForWindow")
-	procSetTimer              = modUser32UI.NewProc("SetTimer")
-	procKillTimer             = modUser32UI.NewProc("KillTimer")
-	procCreateIconIndirect    = modUser32UI.NewProc("CreateIconIndirect")
-	procDestroyIcon           = modUser32UI.NewProc("DestroyIcon")
-	procLoadCursorW           = modUser32UI.NewProc("LoadCursorW")
-	procSendMessageW          = modUser32UI.NewProc("SendMessageW")
-	procGetSystemMetricsUI    = modUser32UI.NewProc("GetSystemMetrics")
-	procSetWindowPos          = modUser32UI.NewProc("SetWindowPos")
+	procRegisterClassExW         = modUser32UI.NewProc("RegisterClassExW")
+	procCreateWindowExW          = modUser32UI.NewProc("CreateWindowExW")
+	procDefWindowProcW           = modUser32UI.NewProc("DefWindowProcW")
+	procShowWindowUI             = modUser32UI.NewProc("ShowWindow")
+	procUpdateWindow             = modUser32UI.NewProc("UpdateWindow")
+	procInvalidateRect           = modUser32UI.NewProc("InvalidateRect")
+	procIsWindowVisible          = modUser32UI.NewProc("IsWindowVisible")
+	procGetClientRect            = modUser32UI.NewProc("GetClientRect")
+	procGetWindowRect            = modUser32UI.NewProc("GetWindowRect")
+	procAdjustWindowRectExForDpi = modUser32UI.NewProc("AdjustWindowRectExForDpi")
+	procAdjustWindowRectEx       = modUser32UI.NewProc("AdjustWindowRectEx")
+	procMonitorFromWindow        = modUser32UI.NewProc("MonitorFromWindow")
+	procMonitorFromRect          = modUser32UI.NewProc("MonitorFromRect")
+	procGetMonitorInfoW          = modUser32UI.NewProc("GetMonitorInfoW")
+	procSystemParametersInfoW    = modUser32UI.NewProc("SystemParametersInfoW")
+	procGetMessageW              = modUser32UI.NewProc("GetMessageW")
+	procTranslateMessage         = modUser32UI.NewProc("TranslateMessage")
+	procDispatchMessageW         = modUser32UI.NewProc("DispatchMessageW")
+	procPostMessageW             = modUser32UI.NewProc("PostMessageW")
+	procPostQuitMessage          = modUser32UI.NewProc("PostQuitMessage")
+	procDestroyWindow            = modUser32UI.NewProc("DestroyWindow")
+	procSetForegroundWindowUI    = modUser32UI.NewProc("SetForegroundWindow")
+	procCreatePopupMenu          = modUser32UI.NewProc("CreatePopupMenu")
+	procAppendMenuW              = modUser32UI.NewProc("AppendMenuW")
+	procTrackPopupMenu           = modUser32UI.NewProc("TrackPopupMenu")
+	procDestroyMenu              = modUser32UI.NewProc("DestroyMenu")
+	procGetCursorPos             = modUser32UI.NewProc("GetCursorPos")
+	procBeginPaint               = modUser32UI.NewProc("BeginPaint")
+	procEndPaint                 = modUser32UI.NewProc("EndPaint")
+	procFillRect                 = modUser32UI.NewProc("FillRect")
+	procDrawTextW                = modUser32UI.NewProc("DrawTextW")
+	procSetWindowTextW           = modUser32UI.NewProc("SetWindowTextW")
+	procGetWindowTextW           = modUser32UI.NewProc("GetWindowTextW")
+	procGetWindowTextLengthW     = modUser32UI.NewProc("GetWindowTextLengthW")
+	procGetDpiForWindow          = modUser32UI.NewProc("GetDpiForWindow")
+	procSetTimer                 = modUser32UI.NewProc("SetTimer")
+	procKillTimer                = modUser32UI.NewProc("KillTimer")
+	procCreateIconIndirect       = modUser32UI.NewProc("CreateIconIndirect")
+	procDestroyIcon              = modUser32UI.NewProc("DestroyIcon")
+	procLoadCursorW              = modUser32UI.NewProc("LoadCursorW")
+	procSendMessageW             = modUser32UI.NewProc("SendMessageW")
+	procGetSystemMetricsUI       = modUser32UI.NewProc("GetSystemMetrics")
+	procSetWindowPos             = modUser32UI.NewProc("SetWindowPos")
 
-	procCreateSolidBrush  = modGdi32UI.NewProc("CreateSolidBrush")
-	procDeleteObjectUI    = modGdi32UI.NewProc("DeleteObject")
-	procCreateFontW       = modGdi32UI.NewProc("CreateFontW")
-	procSelectObjectUI    = modGdi32UI.NewProc("SelectObject")
-	procSetBkMode         = modGdi32UI.NewProc("SetBkMode")
-	procSetTextColor      = modGdi32UI.NewProc("SetTextColor")
-	procStretchDIBits     = modGdi32UI.NewProc("StretchDIBits")
-	procCreateBitmap      = modGdi32UI.NewProc("CreateBitmap")
-	procRoundRect         = modGdi32UI.NewProc("RoundRect")
-	procCreatePen         = modGdi32UI.NewProc("CreatePen")
+	procCreateSolidBrush       = modGdi32UI.NewProc("CreateSolidBrush")
+	procDeleteObjectUI         = modGdi32UI.NewProc("DeleteObject")
+	procCreateFontW            = modGdi32UI.NewProc("CreateFontW")
+	procSelectObjectUI         = modGdi32UI.NewProc("SelectObject")
+	procSetBkMode              = modGdi32UI.NewProc("SetBkMode")
+	procSetTextColor           = modGdi32UI.NewProc("SetTextColor")
+	procStretchDIBits          = modGdi32UI.NewProc("StretchDIBits")
+	procSetStretchBltMode      = modGdi32UI.NewProc("SetStretchBltMode")
+	procCreateBitmap           = modGdi32UI.NewProc("CreateBitmap")
+	procCreateCompatibleDC     = modGdi32UI.NewProc("CreateCompatibleDC")
+	procDeleteDC               = modGdi32UI.NewProc("DeleteDC")
+	procCreateCompatibleBitmap = modGdi32UI.NewProc("CreateCompatibleBitmap")
+	procBitBlt                 = modGdi32UI.NewProc("BitBlt")
+	procRoundRect              = modGdi32UI.NewProc("RoundRect")
+	procCreatePen              = modGdi32UI.NewProc("CreatePen")
 
 	procShellNotifyIconW = modShell32UI.NewProc("Shell_NotifyIconW")
 	procGetModuleHandleW = modKernel32UI.NewProc("GetModuleHandleW")
@@ -75,6 +90,7 @@ const (
 	wsCaption      = 0x00C00000
 	wsSysMenu      = 0x00080000
 	wsMinimizeBox  = 0x00020000
+	wsClipChildren = 0x02000000
 	wsChild        = 0x40000000
 	wsVisible      = 0x10000000
 	wsBorder       = 0x00800000
@@ -85,21 +101,34 @@ const (
 	csHRedraw      = 0x0002
 	csVRedraw      = 0x0001
 
-	wmDestroy   = 0x0002
-	wmPaint     = 0x000F
-	wmClose     = 0x0010
-	wmSetFont   = 0x0030
-	wmCommand   = 0x0111
-	wmTimer     = 0x0113
-	wmLButtonUp = 0x0202
-	wmRButtonUp = 0x0205
-	wmApp       = 0x8000
-	wmTrayIcon  = wmApp + 1
-	wmRefreshUI = wmApp + 2
+	wmDestroy       = 0x0002
+	wmPaint         = 0x000F
+	wmClose         = 0x0010
+	wmEraseBkgnd    = 0x0014
+	wmSetFont       = 0x0030
+	wmCommand       = 0x0111
+	wmTimer         = 0x0113
+	wmLButtonUp     = 0x0202
+	wmRButtonUp     = 0x0205
+	wmDpiChanged    = 0x02E0
+	wmApp           = 0x8000
+	wmTrayIcon      = wmApp + 1
+	wmRefreshUI     = wmApp + 2
+	wmSnapFull      = wmApp + 3
+	wmSnapCountdown = wmApp + 4
 
 	swHide    = 0
 	swShow    = 5
 	swRestore = 9
+
+	swpNoZOrder   = 0x0004
+	swpNoActivate = 0x0010
+
+	spiGetWorkArea          = 0x0030
+	monitorDefaultToNearest = 0x00000002
+
+	colorOnColor = 3
+	srccopy      = 0x00CC0020
 
 	nimAdd    = 0x00000000
 	nimModify = 0x00000001
@@ -117,9 +146,10 @@ const (
 
 	dtLeft        = 0x00000000
 	dtCenter      = 0x00000001
+	dtRight       = 0x00000002
+	dtVCenter     = 0x00000004
 	dtWordBreak   = 0x00000010
 	dtSingleLine  = 0x00000020
-	dtVCenter     = 0x00000004
 	transparentBk = 1
 
 	idMenuShowCard    = 1001
@@ -162,6 +192,13 @@ type point struct {
 
 type rect struct {
 	left, top, right, bottom int32
+}
+
+type monitorInfo struct {
+	cbSize    uint32
+	rcMonitor rect
+	rcWork    rect
+	dwFlags   uint32
 }
 
 type msgStruct struct {
@@ -224,8 +261,10 @@ var (
 type Win32Controller struct {
 	cb               Callbacks
 	startMinimized   bool
+	locale           Locale
 	str              Strings
 	hwnd             uintptr
+	windowStyle      uintptr
 	hIcon            uintptr
 	btnCopyCode      uintptr
 	btnRefreshCode   uintptr
@@ -236,6 +275,29 @@ type Win32Controller struct {
 	btnResetRelay    uintptr
 	showLegacySecret bool
 	dpi              int32
+	layout           CardLayout
+
+	// Cached GDI handles (created once / refreshed on WM_DPICHANGED, deleted on wmDestroy).
+	brushBg       uintptr
+	brushCard     uintptr
+	penBorder     uintptr
+	fontTitle     uintptr
+	fontSubtitle  uintptr
+	fontCode      uintptr
+	fontBody      uintptr
+	fontSmallBold uintptr
+	fontSmall     uintptr
+	fontFootnote  uintptr
+	fontButton    uintptr
+
+	// Async cached UI snapshot so WM_PAINT never performs network/registry I/O.
+	snapMu     sync.RWMutex
+	cachedSnap StateSnapshot
+	hasSnap    bool
+	refreshCh  chan struct{}
+	stopCh     chan struct{}
+	stopOnce   sync.Once
+	bgWg       sync.WaitGroup
 
 	qrMu         sync.Mutex
 	lastQRText   string
@@ -247,16 +309,16 @@ type Win32Controller struct {
 }
 
 func NewPlatformController(cb Callbacks, startMinimized bool) Controller {
+	loc := DetectSystemLocale()
 	return &Win32Controller{
 		cb:             cb,
 		startMinimized: startMinimized,
-		str:            StringsFor(DetectSystemLocale()),
-		dpi:            96,
+		locale:         loc,
+		str:            StringsFor(loc),
+		dpi:            BaseDPI,
+		refreshCh:      make(chan struct{}, 1),
+		stopCh:         make(chan struct{}),
 	}
-}
-
-func (w *Win32Controller) s(px int32) int32 {
-	return (px * w.dpi) / 96
 }
 
 func (w *Win32Controller) Run() error {
@@ -279,12 +341,11 @@ func (w *Win32Controller) Run() error {
 	defer func() {
 		if w.hIcon != 0 {
 			procDestroyIcon.Call(w.hIcon)
+			w.hIcon = 0
 		}
 	}()
 
 	cursor, _, _ := procLoadCursorW.Call(0, 32512) // IDC_ARROW
-	bgBrush, _, _ := procCreateSolidBrush.Call(rgb(248, 249, 252))
-	defer procDeleteObjectUI.Call(bgBrush)
 
 	wc := wndClassExW{
 		cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
@@ -293,19 +354,22 @@ func (w *Win32Controller) Run() error {
 		hInstance:     hInst,
 		hIcon:         w.hIcon,
 		hCursor:       cursor,
-		hbrBackground: bgBrush,
+		hbrBackground: 0, // suppressed via WM_ERASEBKGND returning 1 + double-buffered WM_PAINT
 		lpszClassName: className,
 		hIconSm:       w.hIcon,
 	}
 	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 
-	style := uintptr(wsOverlapped | wsCaption | wsSysMenu | wsMinimizeBox)
+	// WS_CLIPCHILDREN prevents parent repaints from erasing child buttons/edit boxes.
+	// Deliberately omit WS_EX_COMPOSITED to avoid Win11 child EDIT rendering glitches;
+	// paintCard() uses an off-screen CreateCompatibleDC/CreateCompatibleBitmap/BitBlt buffer.
+	w.windowStyle = wsOverlapped | wsCaption | wsSysMenu | wsMinimizeBox | wsClipChildren
 	hwnd, _, err := procCreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(className)),
 		uintptr(unsafe.Pointer(winTitle)),
-		style,
-		200, 100, 440, 748,
+		w.windowStyle,
+		200, 100, uintptr(DesignClientWidth), uintptr(DesignClientHeight),
 		0, 0, hInst, 0,
 	)
 	if hwnd == 0 {
@@ -314,29 +378,43 @@ func (w *Win32Controller) Run() error {
 	w.hwnd = hwnd
 
 	if procGetDpiForWindow.Find() == nil {
-		if d, _, _ := procGetDpiForWindow.Call(hwnd); d >= 96 {
+		if d, _, _ := procGetDpiForWindow.Call(hwnd); d >= uintptr(BaseDPI) {
 			w.dpi = int32(d)
 		}
 	}
 
-	// Center DPI-scaled window on screen
-	winW := w.s(440)
-	winH := w.s(748)
-	scrW, _, _ := procGetSystemMetricsUI.Call(0)
-	scrH, _, _ := procGetSystemMetricsUI.Call(1)
-	posX := (int32(scrW) - winW) / 2
-	posY := (int32(scrH) - winH) / 2
-	if posX < 20 {
-		posX = 20
+	ncW, ncH := w.measureNonClientFrame(w.windowStyle, 0, w.dpi)
+	workArea := w.getWorkArea(nil)
+	w.layout = ComputeCardLayout(w.dpi, workArea, ncW, ncH)
+	procSetWindowPos.Call(
+		hwnd, 0,
+		uintptr(w.layout.WindowX), uintptr(w.layout.WindowY),
+		uintptr(w.layout.OuterWidth), uintptr(w.layout.OuterHeight),
+		swpNoZOrder,
+	)
+
+	w.initGDIResources()
+	defer w.destroyGDIResources()
+
+	if w.cb.GetSnapshot != nil {
+		initSnap := w.cb.GetSnapshot()
+		w.updateQRCache(initSnap.PairingURI)
+		w.snapMu.Lock()
+		w.cachedSnap = initSnap
+		w.hasSnap = true
+		w.snapMu.Unlock()
 	}
-	if posY < 20 {
-		posY = 20
-	}
-	procSetWindowPos.Call(hwnd, 0, uintptr(posX), uintptr(posY), uintptr(winW), uintptr(winH), 0x0004)
 
 	w.createControls(hInst)
 	w.addTrayIcon()
 	defer w.removeTrayIcon()
+
+	w.bgWg.Add(1)
+	go w.snapshotLoop()
+	defer func() {
+		w.stopBackground()
+		w.bgWg.Wait()
+	}()
 
 	procSetTimer.Call(hwnd, timerRefreshID, 1000, 0)
 	defer procKillTimer.Call(hwnd, timerRefreshID)
@@ -370,29 +448,275 @@ func (w *Win32Controller) Close() {
 	}
 }
 
+func (w *Win32Controller) stopBackground() {
+	w.stopOnce.Do(func() {
+		if w.stopCh != nil {
+			close(w.stopCh)
+		}
+	})
+}
+
+func (w *Win32Controller) requestAsyncRefresh() {
+	select {
+	case w.refreshCh <- struct{}{}:
+	default:
+	}
+}
+
+func (w *Win32Controller) snapshotLoop() {
+	defer w.bgWg.Done()
+	slowTicker := time.NewTicker(15 * time.Second)
+	defer slowTicker.Stop()
+
+	for {
+		select {
+		case <-w.stopCh:
+			return
+		case <-w.refreshCh:
+		case <-slowTicker.C:
+			if !w.isWindowVisible() {
+				continue
+			}
+		}
+
+		if w.cb.GetSnapshot == nil {
+			continue
+		}
+		next := w.cb.GetSnapshot()
+		w.updateQRCache(next.PairingURI)
+
+		w.snapMu.Lock()
+		prev := w.cachedSnap
+		hadSnap := w.hasSnap
+		w.cachedSnap = next
+		w.hasSnap = true
+		w.snapMu.Unlock()
+
+		diff := SnapshotDiffFull
+		if hadSnap {
+			diff = DiffSnapshots(prev, next)
+		}
+		if w.hwnd == 0 {
+			continue
+		}
+		switch diff {
+		case SnapshotDiffFull:
+			procPostMessageW.Call(w.hwnd, wmSnapFull, 0, 0)
+		case SnapshotDiffCountdownOnly:
+			procPostMessageW.Call(w.hwnd, wmSnapCountdown, 0, 0)
+		}
+	}
+}
+
+func (w *Win32Controller) getCachedSnapshot() StateSnapshot {
+	w.snapMu.RLock()
+	defer w.snapMu.RUnlock()
+	return w.cachedSnap
+}
+
+func (w *Win32Controller) isWindowVisible() bool {
+	if w.hwnd == 0 {
+		return false
+	}
+	r, _, _ := procIsWindowVisible.Call(w.hwnd)
+	return r != 0
+}
+
+func (w *Win32Controller) invalidateFull() {
+	if w.hwnd != 0 {
+		procInvalidateRect.Call(w.hwnd, 0, 0)
+	}
+}
+
+func (w *Win32Controller) invalidateRect(r LayoutRect) {
+	if w.hwnd == 0 {
+		return
+	}
+	rc := rect{left: r.Left, top: r.Top, right: r.Right, bottom: r.Bottom}
+	procInvalidateRect.Call(w.hwnd, uintptr(unsafe.Pointer(&rc)), 0)
+}
+
+func (w *Win32Controller) measureNonClientFrame(style, exStyle uintptr, dpi int32) (int32, int32) {
+	rc := rect{left: 0, top: 0, right: 100, bottom: 100}
+	ok := false
+	if procAdjustWindowRectExForDpi.Find() == nil {
+		r, _, _ := procAdjustWindowRectExForDpi.Call(uintptr(unsafe.Pointer(&rc)), style, 0, exStyle, uintptr(dpi))
+		ok = r != 0
+	}
+	if !ok && procAdjustWindowRectEx.Find() == nil {
+		r, _, _ := procAdjustWindowRectEx.Call(uintptr(unsafe.Pointer(&rc)), style, 0, exStyle)
+		ok = r != 0
+	}
+	if !ok {
+		return ScaleDIP(16, dpi), ScaleDIP(39, dpi)
+	}
+	ncW := (rc.right - rc.left) - 100
+	ncH := (rc.bottom - rc.top) - 100
+	if ncW < 0 {
+		ncW = 0
+	}
+	if ncH < 0 {
+		ncH = 0
+	}
+	return ncW, ncH
+}
+
+func (w *Win32Controller) getWorkArea(hint *rect) LayoutRect {
+	if procGetMonitorInfoW.Find() == nil {
+		var hMon uintptr
+		if hint != nil && procMonitorFromRect.Find() == nil {
+			hMon, _, _ = procMonitorFromRect.Call(uintptr(unsafe.Pointer(hint)), monitorDefaultToNearest)
+		} else if w.hwnd != 0 && procMonitorFromWindow.Find() == nil {
+			hMon, _, _ = procMonitorFromWindow.Call(w.hwnd, monitorDefaultToNearest)
+		}
+		if hMon != 0 {
+			var mi monitorInfo
+			mi.cbSize = uint32(unsafe.Sizeof(mi))
+			if r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi))); r != 0 {
+				if mi.rcWork.right > mi.rcWork.left && mi.rcWork.bottom > mi.rcWork.top {
+					return LayoutRect{
+						Left:   mi.rcWork.left,
+						Top:    mi.rcWork.top,
+						Right:  mi.rcWork.right,
+						Bottom: mi.rcWork.bottom,
+					}
+				}
+			}
+		}
+	}
+	if procSystemParametersInfoW.Find() == nil {
+		var wa rect
+		if r, _, _ := procSystemParametersInfoW.Call(spiGetWorkArea, 0, uintptr(unsafe.Pointer(&wa)), 0); r != 0 {
+			if wa.right > wa.left && wa.bottom > wa.top {
+				return LayoutRect{Left: wa.left, Top: wa.top, Right: wa.right, Bottom: wa.bottom}
+			}
+		}
+	}
+	scrW, _, _ := procGetSystemMetricsUI.Call(0)
+	scrH, _, _ := procGetSystemMetricsUI.Call(1)
+	if scrW > 0 && scrH > 0 {
+		return LayoutRect{Left: 0, Top: 0, Right: int32(scrW), Bottom: int32(scrH)}
+	}
+	return LayoutRect{Left: 0, Top: 0, Right: 1920, Bottom: 1032}
+}
+
+func deleteGDIHandle(h *uintptr) {
+	if *h != 0 {
+		procDeleteObjectUI.Call(*h)
+		*h = 0
+	}
+}
+
+func (w *Win32Controller) initGDIResources() {
+	if w.brushBg == 0 {
+		w.brushBg, _, _ = procCreateSolidBrush.Call(rgb(248, 249, 252))
+	}
+	if w.brushCard == 0 {
+		w.brushCard, _, _ = procCreateSolidBrush.Call(rgb(255, 255, 255))
+	}
+	if w.penBorder == 0 {
+		w.penBorder, _, _ = procCreatePen.Call(0, 1, rgb(225, 228, 234))
+	}
+	w.recreateFonts()
+}
+
+func (w *Win32Controller) createDIPFont(pxHeight, weight int32) uintptr {
+	face, _ := syscall.UTF16PtrFromString(FontFamilyForLocale(w.locale))
+	// Negative cHeight selects exact character em-height in pixels (DIP * effectiveDPI / 96).
+	height := uintptr(int32(-pxHeight))
+	f, _, _ := procCreateFontW.Call(
+		height, 0, 0, 0, uintptr(weight),
+		0, 0, 0, 1, 0, 0, 5, 0,
+		uintptr(unsafe.Pointer(face)),
+	)
+	return f
+}
+
+func (w *Win32Controller) recreateFonts() {
+	fh := w.layout.Fonts
+	oldTitle := w.fontTitle
+	oldSubtitle := w.fontSubtitle
+	oldCode := w.fontCode
+	oldBody := w.fontBody
+	oldSmallBold := w.fontSmallBold
+	oldSmall := w.fontSmall
+	oldFootnote := w.fontFootnote
+	oldButton := w.fontButton
+
+	w.fontTitle = w.createDIPFont(fh.Title, 700)
+	w.fontSubtitle = w.createDIPFont(fh.Subtitle, 600)
+	w.fontCode = w.createDIPFont(fh.Code, 700)
+	w.fontBody = w.createDIPFont(fh.Body, 500)
+	w.fontSmallBold = w.createDIPFont(fh.SmallBold, 600)
+	w.fontSmall = w.createDIPFont(fh.Small, 400)
+	w.fontFootnote = w.createDIPFont(fh.Footnote, 400)
+	w.fontButton = w.createDIPFont(fh.Button, 500)
+
+	w.applyControlFonts()
+
+	deleteGDIHandle(&oldTitle)
+	deleteGDIHandle(&oldSubtitle)
+	deleteGDIHandle(&oldCode)
+	deleteGDIHandle(&oldBody)
+	deleteGDIHandle(&oldSmallBold)
+	deleteGDIHandle(&oldSmall)
+	deleteGDIHandle(&oldFootnote)
+	deleteGDIHandle(&oldButton)
+}
+
+func (w *Win32Controller) applyControlFonts() {
+	setFont := func(ctrl, font uintptr) {
+		if ctrl != 0 && font != 0 {
+			procSendMessageW.Call(ctrl, wmSetFont, font, 1)
+		}
+	}
+	setFont(w.btnCopyCode, w.fontButton)
+	setFont(w.btnRefreshCode, w.fontButton)
+	setFont(w.btnToggleLegacy, w.fontButton)
+	setFont(w.btnCopyLegacy, w.fontButton)
+	setFont(w.editRelayURL, w.fontSmall)
+	setFont(w.btnApplyRelay, w.fontButton)
+	setFont(w.btnResetRelay, w.fontButton)
+}
+
+func (w *Win32Controller) destroyGDIResources() {
+	deleteGDIHandle(&w.brushBg)
+	deleteGDIHandle(&w.brushCard)
+	deleteGDIHandle(&w.penBorder)
+	deleteGDIHandle(&w.fontTitle)
+	deleteGDIHandle(&w.fontSubtitle)
+	deleteGDIHandle(&w.fontCode)
+	deleteGDIHandle(&w.fontBody)
+	deleteGDIHandle(&w.fontSmallBold)
+	deleteGDIHandle(&w.fontSmall)
+	deleteGDIHandle(&w.fontFootnote)
+	deleteGDIHandle(&w.fontButton)
+}
+
 func (w *Win32Controller) createControls(hInst uintptr) {
 	btnClass, _ := syscall.UTF16PtrFromString("BUTTON")
-	makeBtn := func(text string, id uintptr, x, y, width, height int32) uintptr {
+	makeBtn := func(text string, id uintptr, r LayoutRect) uintptr {
 		t, _ := syscall.UTF16PtrFromString(text)
 		h, _, _ := procCreateWindowExW.Call(
 			0,
 			uintptr(unsafe.Pointer(btnClass)),
 			uintptr(unsafe.Pointer(t)),
 			wsChild|wsVisible|wsTabStop|bsPushButton,
-			uintptr(w.s(x)), uintptr(w.s(y)), uintptr(w.s(width)), uintptr(w.s(height)),
+			uintptr(r.Left), uintptr(r.Top), uintptr(r.Width()), uintptr(r.Height()),
 			w.hwnd, id, hInst, 0,
 		)
-		font := w.createFont(12, 500)
-		procSendMessageW.Call(h, wmSetFont, font, 1)
+		if h != 0 && w.fontButton != 0 {
+			procSendMessageW.Call(h, wmSetFont, w.fontButton, 1)
+		}
 		return h
 	}
-	w.btnCopyCode = makeBtn(w.str.BtnCopyCode, idBtnCopyCode, 28, 198, 182, 34)
-	w.btnRefreshCode = makeBtn(w.str.BtnRefreshCode, idBtnRefreshCode, 220, 198, 182, 34)
-	w.btnToggleLegacy = makeBtn(w.str.BtnShowLegacy, idBtnToggleLegacy, 28, 510, 240, 32)
-	w.btnCopyLegacy = makeBtn(w.str.BtnCopyLegacy, idBtnCopyLegacy, 278, 510, 124, 32)
+	l := w.layout
+	w.btnCopyCode = makeBtn(w.str.BtnCopyCode, idBtnCopyCode, l.BtnCopyCode)
+	w.btnRefreshCode = makeBtn(w.str.BtnRefreshCode, idBtnRefreshCode, l.BtnRefreshCode)
+	w.btnToggleLegacy = makeBtn(w.str.BtnShowLegacy, idBtnToggleLegacy, l.BtnToggleLegacy)
+	w.btnCopyLegacy = makeBtn(w.str.BtnCopyLegacy, idBtnCopyLegacy, l.BtnCopyLegacy)
 
-	// Custom 5G Relay URL edit box + Apply / Default buttons
-	snap := w.cb.GetSnapshot()
+	snap := w.getCachedSnapshot()
 	editClass, _ := syscall.UTF16PtrFromString("EDIT")
 	relayInit, _ := syscall.UTF16PtrFromString(snap.RelayURL)
 	w.editRelayURL, _, _ = procCreateWindowExW.Call(
@@ -400,13 +724,31 @@ func (w *Win32Controller) createControls(hInst uintptr) {
 		uintptr(unsafe.Pointer(editClass)),
 		uintptr(unsafe.Pointer(relayInit)),
 		wsChild|wsVisible|wsTabStop|wsBorder|esAutoHScroll,
-		uintptr(w.s(38)), uintptr(w.s(576)), uintptr(w.s(228)), uintptr(w.s(26)),
+		uintptr(l.EditRelayURL.Left), uintptr(l.EditRelayURL.Top),
+		uintptr(l.EditRelayURL.Width()), uintptr(l.EditRelayURL.Height()),
 		w.hwnd, idEditRelayURL, hInst, 0,
 	)
-	editFont := w.createFont(11, 400)
-	procSendMessageW.Call(w.editRelayURL, wmSetFont, editFont, 1)
-	w.btnApplyRelay = makeBtn(w.str.BtnApplyRelay, idBtnApplyRelay, 272, 575, 56, 28)
-	w.btnResetRelay = makeBtn(w.str.BtnDefaultRelay, idBtnResetRelay, 334, 575, 58, 28)
+	if w.editRelayURL != 0 && w.fontSmall != 0 {
+		procSendMessageW.Call(w.editRelayURL, wmSetFont, w.fontSmall, 1)
+	}
+	w.btnApplyRelay = makeBtn(w.str.BtnApplyRelay, idBtnApplyRelay, l.BtnApplyRelay)
+	w.btnResetRelay = makeBtn(w.str.BtnDefaultRelay, idBtnResetRelay, l.BtnResetRelay)
+}
+
+func (w *Win32Controller) repositionControls() {
+	move := func(hwnd uintptr, r LayoutRect) {
+		if hwnd != 0 {
+			procSetWindowPos.Call(hwnd, 0, uintptr(r.Left), uintptr(r.Top), uintptr(r.Width()), uintptr(r.Height()), swpNoZOrder|swpNoActivate)
+		}
+	}
+	l := w.layout
+	move(w.btnCopyCode, l.BtnCopyCode)
+	move(w.btnRefreshCode, l.BtnRefreshCode)
+	move(w.btnToggleLegacy, l.BtnToggleLegacy)
+	move(w.btnCopyLegacy, l.BtnCopyLegacy)
+	move(w.editRelayURL, l.EditRelayURL)
+	move(w.btnApplyRelay, l.BtnApplyRelay)
+	move(w.btnResetRelay, l.BtnResetRelay)
 }
 
 func (w *Win32Controller) readEditText(hwnd uintptr) string {
@@ -435,12 +777,14 @@ func (w *Win32Controller) applyRelayURL(raw string) {
 		w.relayToast = w.str.RelayInvalidToast
 		w.relayToastOK = false
 	} else {
-		snap := w.cb.GetSnapshot()
-		w.setRelayEditText(snap.RelayURL)
+		if norm, nerr := storage.NormalizeRelayURL(raw); nerr == nil {
+			w.setRelayEditText(norm)
+		}
 		w.relayToast = w.str.RelaySavedToast
 		w.relayToastOK = true
+		w.requestAsyncRefresh()
 	}
-	procInvalidateRect.Call(w.hwnd, 0, 1)
+	w.invalidateFull()
 }
 
 func (w *Win32Controller) addTrayIcon() {
@@ -465,7 +809,8 @@ func (w *Win32Controller) removeTrayIcon() {
 }
 
 func (w *Win32Controller) showTrayMenu() {
-	snap := w.cb.GetSnapshot()
+	snap := w.getCachedSnapshot()
+	w.requestAsyncRefresh()
 	hMenu, _, _ := procCreatePopupMenu.Call()
 	if hMenu == 0 {
 		return
@@ -503,8 +848,32 @@ func (w *Win32Controller) showTrayMenu() {
 	procTrackPopupMenu.Call(hMenu, tpmRightBtn|tpmBottom, uintptr(pt.x), uintptr(pt.y), 0, w.hwnd, 0)
 }
 
+func (w *Win32Controller) handleDPIChanged(newDPI int32) {
+	if newDPI < BaseDPI {
+		newDPI = BaseDPI
+	}
+	var curRC rect
+	procGetWindowRect.Call(w.hwnd, uintptr(unsafe.Pointer(&curRC)))
+	workArea := w.getWorkArea(&curRC)
+	ncW, ncH := w.measureNonClientFrame(w.windowStyle, 0, newDPI)
+	w.dpi = newDPI
+	w.layout = ComputeCardLayout(w.dpi, workArea, ncW, ncH)
+	posX, posY := ClampWindowOrigin(curRC.left, curRC.top, w.layout.OuterWidth, w.layout.OuterHeight, workArea)
+	w.layout.WindowX = posX
+	w.layout.WindowY = posY
+	procSetWindowPos.Call(
+		w.hwnd, 0,
+		uintptr(posX), uintptr(posY),
+		uintptr(w.layout.OuterWidth), uintptr(w.layout.OuterHeight),
+		swpNoZOrder|swpNoActivate,
+	)
+	w.recreateFonts()
+	w.repositionControls()
+	w.invalidateFull()
+}
+
 func (w *Win32Controller) paintCard() {
-	snap := w.cb.GetSnapshot()
+	snap := w.getCachedSnapshot()
 	var ps paintStruct
 	hdc, _, _ := procBeginPaint.Call(w.hwnd, uintptr(unsafe.Pointer(&ps)))
 	if hdc == 0 {
@@ -512,10 +881,38 @@ func (w *Win32Controller) paintCard() {
 	}
 	defer procEndPaint.Call(w.hwnd, uintptr(unsafe.Pointer(&ps)))
 
-	procSetBkMode.Call(hdc, transparentBk)
+	var clientRC rect
+	procGetClientRect.Call(w.hwnd, uintptr(unsafe.Pointer(&clientRC)))
+	cw := clientRC.right - clientRC.left
+	ch := clientRC.bottom - clientRC.top
+	if cw <= 0 || ch <= 0 {
+		return
+	}
+
+	targetDC := hdc
+	var memDC, memBmp, oldBmp uintptr
+	if procCreateCompatibleDC.Find() == nil && procCreateCompatibleBitmap.Find() == nil && procBitBlt.Find() == nil {
+		if dc, _, _ := procCreateCompatibleDC.Call(hdc); dc != 0 {
+			if bmp, _, _ := procCreateCompatibleBitmap.Call(hdc, uintptr(cw), uintptr(ch)); bmp != 0 {
+				memDC = dc
+				memBmp = bmp
+				oldBmp, _, _ = procSelectObjectUI.Call(memDC, memBmp)
+				targetDC = memDC
+			} else {
+				procDeleteDC.Call(dc)
+			}
+		}
+	}
+
+	if w.brushBg != 0 {
+		procFillRect.Call(targetDC, uintptr(unsafe.Pointer(&clientRC)), w.brushBg)
+	}
+	procSetBkMode.Call(targetDC, transparentBk)
+
+	l := w.layout
 
 	// Header title, LAN/5G status & embedded Agent Cockpit (ade.v1) status
-	w.drawText(hdc, w.str.HeaderTitle, 28, 16, 374, 44, 20, 700, rgb(29, 29, 31), dtLeft|dtSingleLine)
+	w.drawText(targetDC, w.str.HeaderTitle, l.HeaderTitle, w.fontTitle, rgb(29, 29, 31), dtLeft|dtSingleLine|dtVCenter)
 
 	lanDisplay := snap.LANIP
 	if lanDisplay == "" {
@@ -527,67 +924,117 @@ func (w *Win32Controller) paintCard() {
 		statusLabel = fmt.Sprintf(w.str.StatusReadyFmt, lanDisplay, snap.RFBPort)
 		statusColor = rgb(24, 138, 61)
 	}
-	w.drawText(hdc, statusLabel, 28, 46, 404, 66, 12, 600, statusColor, dtLeft|dtSingleLine)
+	w.drawText(targetDC, statusLabel, l.StatusLine, w.fontSubtitle, statusColor, dtLeft|dtSingleLine|dtVCenter)
 
 	agentLabel := w.str.FormatAgentStatus(snap.AgentReady, snap.DetectedCLICount)
 	agentColor := rgb(110, 110, 115)
 	if snap.AgentReady {
 		agentColor = rgb(0, 102, 204)
 	}
-	w.drawText(hdc, agentLabel, 28, 68, 404, 88, 11, 600, agentColor, dtLeft|dtSingleLine)
+	w.drawText(targetDC, agentLabel, l.AgentStatusLine, w.fontSmallBold, agentColor, dtLeft|dtSingleLine|dtVCenter)
 
 	// 6-Digit Pairing Code Card box
-	w.drawRoundedBox(hdc, 28, 96, 402, 184, rgb(255, 255, 255), rgb(225, 228, 234))
-	w.drawText(hdc, w.str.CodeCardTitle, 42, 106, 388, 126, 12, 500, rgb(110, 110, 115), dtLeft|dtSingleLine)
-	w.drawText(hdc, snap.Code.FormattedCode(), 42, 126, 260, 174, 34, 700, rgb(0, 122, 255), dtLeft|dtSingleLine)
+	w.drawCardBox(targetDC, l.CodeCardBox)
+	w.drawText(targetDC, w.str.CodeCardTitle, l.CodeCardTitle, w.fontBody, rgb(110, 110, 115), dtLeft|dtSingleLine|dtVCenter)
+	w.drawText(targetDC, snap.Code.FormattedCode(), l.CodeDigits, w.fontCode, rgb(0, 122, 255), dtLeft|dtSingleLine|dtVCenter)
 	countdown := fmt.Sprintf(w.str.CodeRefreshFmt, snap.Code.RemainingSeconds)
 	if snap.Code.IsRateLimited {
 		countdown = fmt.Sprintf(w.str.CodeCooldownFmt, snap.Code.CooldownRemainingSeconds)
 	}
-	w.drawText(hdc, countdown, 260, 140, 392, 166, 12, 600, rgb(90, 90, 96), dtCenter|dtSingleLine)
+	w.drawText(targetDC, countdown, l.CodeCountdown, w.fontSubtitle, rgb(90, 90, 96), dtRight|dtSingleLine|dtVCenter)
 
-	// QR Code Card
-	w.drawRoundedBox(hdc, 28, 242, 402, 498, rgb(255, 255, 255), rgb(225, 228, 234))
-	w.drawText(hdc, w.str.QRPrompt, 40, 250, 390, 272, 12, 500, rgb(110, 110, 115), dtCenter|dtSingleLine)
-	w.drawQRBitmap(hdc, snap.PairingURI, 112, 276, 206)
+	// QR Code Card (QRPrompt and LegacyLabel strictly disjoint with DT_WORDBREAK)
+	w.drawCardBox(targetDC, l.QRCardBox)
+	w.drawText(targetDC, w.str.QRPrompt, l.QRPrompt, w.fontBody, rgb(110, 110, 115), dtCenter|dtWordBreak)
+	w.drawQRBitmap(targetDC, snap.PairingURI, l.QRBitmap)
 	if w.showLegacySecret {
-		w.drawText(hdc, fmt.Sprintf(w.str.LegacyShownFmt, snap.RFBSecret, snap.RFBPort), 36, 468, 394, 492, 11, 600, rgb(29, 29, 31), dtCenter|dtSingleLine)
+		w.drawText(targetDC, fmt.Sprintf(w.str.LegacyShownFmt, snap.RFBSecret, snap.RFBPort), l.LegacyLabel, w.fontSmallBold, rgb(29, 29, 31), dtCenter|dtWordBreak)
 	} else {
-		w.drawText(hdc, w.str.LegacyHiddenHint, 36, 466, 394, 494, 10, 400, rgb(110, 110, 115), dtCenter|dtWordBreak)
+		w.drawText(targetDC, w.str.LegacyHiddenHint, l.LegacyLabel, w.fontSmall, rgb(110, 110, 115), dtCenter|dtWordBreak)
 	}
 
 	// Custom 5G Relay URL Card
-	w.drawRoundedBox(hdc, 28, 550, 402, 628, rgb(255, 255, 255), rgb(225, 228, 234))
-	w.drawText(hdc, w.str.RelaySectionLabel, 38, 557, 392, 574, 11, 600, rgb(70, 70, 76), dtLeft|dtSingleLine)
+	w.drawCardBox(targetDC, l.RelayCardBox)
+	w.drawText(targetDC, w.str.RelaySectionLabel, l.RelaySectionLabel, w.fontSmallBold, rgb(70, 70, 76), dtLeft|dtSingleLine|dtVCenter)
 	if w.relayToast != "" {
 		col := rgb(24, 138, 61)
 		if !w.relayToastOK {
 			col = rgb(196, 43, 28)
 		}
-		w.drawText(hdc, w.relayToast, 38, 607, 392, 624, 10, 600, col, dtLeft|dtSingleLine)
+		w.drawText(targetDC, w.relayToast, l.RelayStatusLine, w.fontSmallBold, col, dtLeft|dtSingleLine|dtVCenter)
 	} else if snap.RelayOverriddenByEnv {
-		w.drawText(hdc, w.str.RelayEnvHint, 38, 607, 392, 624, 10, 500, rgb(180, 100, 0), dtLeft|dtSingleLine)
+		w.drawText(targetDC, w.str.RelayEnvHint, l.RelayStatusLine, w.fontFootnote, rgb(180, 100, 0), dtLeft|dtSingleLine|dtVCenter)
 	}
 
 	// Honest user-mode scope note
-	w.drawText(hdc, w.str.ScopeNote, 28, 636, 402, 704, 10, 400, rgb(110, 110, 115), dtLeft|dtWordBreak)
+	w.drawText(targetDC, w.str.ScopeNote, l.ScopeNote, w.fontFootnote, rgb(110, 110, 115), dtLeft|dtWordBreak)
+
+	if memDC != 0 {
+		bx := ps.rcPaint.left
+		by := ps.rcPaint.top
+		br := ps.rcPaint.right
+		bb := ps.rcPaint.bottom
+		if bx < clientRC.left {
+			bx = clientRC.left
+		}
+		if by < clientRC.top {
+			by = clientRC.top
+		}
+		if br > clientRC.right {
+			br = clientRC.right
+		}
+		if bb > clientRC.bottom {
+			bb = clientRC.bottom
+		}
+		if br <= bx || bb <= by {
+			bx, by, br, bb = clientRC.left, clientRC.top, clientRC.right, clientRC.bottom
+		}
+		procBitBlt.Call(
+			hdc,
+			uintptr(bx), uintptr(by), uintptr(br-bx), uintptr(bb-by),
+			memDC,
+			uintptr(bx), uintptr(by),
+			srccopy,
+		)
+		procSelectObjectUI.Call(memDC, oldBmp)
+		procDeleteObjectUI.Call(memBmp)
+		procDeleteDC.Call(memDC)
+	}
 }
 
-func (w *Win32Controller) drawQRBitmap(hdc uintptr, uri string, x, y, drawSize int32) {
+func (w *Win32Controller) updateQRCache(uri string) {
 	if uri == "" {
 		return
 	}
 	w.qrMu.Lock()
-	if uri != w.lastQRText {
-		if qr, err := pairing.EncodeQR([]byte(uri)); err == nil {
-			px, qw, qh := qr.ToBGRA32(4, 2)
-			w.qrPixels = px
-			w.qrWidth = qw
-			w.qrHeight = qh
-			w.lastQRText = uri
-		}
+	unchanged := uri == w.lastQRText && len(w.qrPixels) > 0
+	w.qrMu.Unlock()
+	if unchanged {
+		return
 	}
-	pixels, qw, qh := w.qrPixels, w.qrWidth, w.qrHeight
+	qr, err := pairing.EncodeQR([]byte(uri))
+	if err != nil {
+		return
+	}
+	px, qw, qh := qr.ToBGRA32(4, 2)
+	w.qrMu.Lock()
+	w.qrPixels = px
+	w.qrWidth = qw
+	w.qrHeight = qh
+	w.lastQRText = uri
+	w.qrMu.Unlock()
+}
+
+func (w *Win32Controller) drawQRBitmap(hdc uintptr, uri string, r LayoutRect) {
+	if uri == "" {
+		return
+	}
+	w.qrMu.Lock()
+	var pixels []byte
+	var qw, qh int
+	if uri == w.lastQRText && len(w.qrPixels) > 0 {
+		pixels, qw, qh = w.qrPixels, w.qrWidth, w.qrHeight
+	}
 	w.qrMu.Unlock()
 
 	if len(pixels) == 0 || qw <= 0 || qh <= 0 {
@@ -601,51 +1048,44 @@ func (w *Win32Controller) drawQRBitmap(hdc uintptr, uri string, x, y, drawSize i
 		biBitCount:    32,
 		biCompression: 0,
 	}
+	if procSetStretchBltMode.Find() == nil {
+		procSetStretchBltMode.Call(hdc, colorOnColor)
+	}
 	procStretchDIBits.Call(
 		hdc,
-		uintptr(w.s(x)), uintptr(w.s(y)), uintptr(w.s(drawSize)), uintptr(w.s(drawSize)),
+		uintptr(r.Left), uintptr(r.Top), uintptr(r.Width()), uintptr(r.Height()),
 		0, 0, uintptr(qw), uintptr(qh),
 		uintptr(unsafe.Pointer(&pixels[0])),
 		uintptr(unsafe.Pointer(&bi)),
 		0,
-		0x00CC0020, // SRCCOPY
+		srccopy,
 	)
 }
 
-func (w *Win32Controller) drawRoundedBox(hdc uintptr, x1, y1, x2, y2 int32, fillColor, borderColor uintptr) {
-	brush, _, _ := procCreateSolidBrush.Call(fillColor)
-	pen, _, _ := procCreatePen.Call(0, 1, borderColor)
-	oldB, _, _ := procSelectObjectUI.Call(hdc, brush)
-	oldP, _, _ := procSelectObjectUI.Call(hdc, pen)
-	procRoundRect.Call(hdc, uintptr(w.s(x1)), uintptr(w.s(y1)), uintptr(w.s(x2)), uintptr(w.s(y2)), uintptr(w.s(14)), uintptr(w.s(14)))
+func (w *Win32Controller) drawCardBox(hdc uintptr, r LayoutRect) {
+	if w.brushCard == 0 || w.penBorder == 0 {
+		return
+	}
+	oldB, _, _ := procSelectObjectUI.Call(hdc, w.brushCard)
+	oldP, _, _ := procSelectObjectUI.Call(hdc, w.penBorder)
+	cr := w.layout.CornerRadius
+	procRoundRect.Call(hdc, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right), uintptr(r.Bottom), uintptr(cr), uintptr(cr))
 	procSelectObjectUI.Call(hdc, oldB)
 	procSelectObjectUI.Call(hdc, oldP)
-	procDeleteObjectUI.Call(brush)
-	procDeleteObjectUI.Call(pen)
 }
 
-func (w *Win32Controller) createFont(ptSize int32, weight int32) uintptr {
-	face, _ := syscall.UTF16PtrFromString("Segoe UI")
-	height := -((ptSize * w.dpi) / 72)
-	f, _, _ := procCreateFontW.Call(
-		uintptr(height), 0, 0, 0, uintptr(weight),
-		0, 0, 0, 1, 0, 0, 5, 0,
-		uintptr(unsafe.Pointer(face)),
-	)
-	return f
-}
-
-func (w *Win32Controller) drawText(hdc uintptr, text string, l, t, r, b, ptSize, weight int32, col, flags uintptr) {
-	font := w.createFont(ptSize, weight)
+func (w *Win32Controller) drawText(hdc uintptr, text string, r LayoutRect, font, col, flags uintptr) {
+	if font == 0 {
+		return
+	}
 	oldF, _, _ := procSelectObjectUI.Call(hdc, font)
 	procSetTextColor.Call(hdc, col)
-	rc := rect{left: w.s(l), top: w.s(t), right: w.s(r), bottom: w.s(b)}
+	rc := rect{left: r.Left, top: r.Top, right: r.Right, bottom: r.Bottom}
 	u16, _ := syscall.UTF16FromString(text)
 	if len(u16) > 1 {
 		procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(&u16[0])), uintptr(len(u16)-1), uintptr(unsafe.Pointer(&rc)), flags)
 	}
 	procSelectObjectUI.Call(hdc, oldF)
-	procDeleteObjectUI.Call(font)
 }
 
 func win32WndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
@@ -655,17 +1095,39 @@ func win32WndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 
 	if w != nil {
 		switch msg {
+		case wmEraseBkgnd:
+			return 1
 		case wmPaint:
 			w.paintCard()
 			return 0
-		case wmTimer, wmRefreshUI:
-			procInvalidateRect.Call(hwnd, 0, 1)
+		case wmDpiChanged:
+			w.handleDPIChanged(int32(wParam & 0xFFFF))
+			return 0
+		case wmTimer:
+			if w.isWindowVisible() {
+				w.requestAsyncRefresh()
+			}
+			return 0
+		case wmRefreshUI:
+			w.requestAsyncRefresh()
+			return 0
+		case wmSnapFull:
+			if w.isWindowVisible() {
+				w.invalidateFull()
+			}
+			return 0
+		case wmSnapCountdown:
+			if w.isWindowVisible() {
+				w.invalidateRect(w.layout.CodeCountdown)
+			}
 			return 0
 		case wmClose:
 			// Hide to system tray instead of quitting
 			procShowWindowUI.Call(hwnd, swHide)
 			return 0
 		case wmDestroy:
+			w.stopBackground()
+			w.destroyGDIResources()
 			procPostQuitMessage.Call(0)
 			return 0
 		case wmTrayIcon:
@@ -673,7 +1135,8 @@ func win32WndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			case wmLButtonUp:
 				procShowWindowUI.Call(hwnd, swRestore)
 				procSetForegroundWindowUI.Call(hwnd)
-				procInvalidateRect.Call(hwnd, 0, 1)
+				w.requestAsyncRefresh()
+				w.invalidateFull()
 			case wmRButtonUp:
 				w.showTrayMenu()
 			}
@@ -684,7 +1147,8 @@ func win32WndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			case idMenuShowCard:
 				procShowWindowUI.Call(hwnd, swRestore)
 				procSetForegroundWindowUI.Call(hwnd)
-				procInvalidateRect.Call(hwnd, 0, 1)
+				w.requestAsyncRefresh()
+				w.invalidateFull()
 			case idMenuCopyCode, idBtnCopyCode:
 				if w.cb.CopySixDigitCode != nil {
 					w.cb.CopySixDigitCode()
@@ -693,7 +1157,7 @@ func win32WndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				if w.cb.RefreshSixDigit != nil {
 					w.cb.RefreshSixDigit()
 				}
-				procInvalidateRect.Call(hwnd, 0, 1)
+				w.requestAsyncRefresh()
 			case idBtnToggleLegacy:
 				w.showLegacySecret = !w.showLegacySecret
 				label := w.str.BtnShowLegacy
@@ -702,7 +1166,7 @@ func win32WndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				}
 				p, _ := syscall.UTF16PtrFromString(label)
 				procSetWindowTextW.Call(w.btnToggleLegacy, uintptr(unsafe.Pointer(p)))
-				procInvalidateRect.Call(hwnd, 0, 1)
+				w.invalidateFull()
 			case idBtnCopyLegacy:
 				if w.cb.CopyLegacyPasscode != nil {
 					w.cb.CopyLegacyPasscode()
@@ -764,6 +1228,12 @@ func createAppTrayIcon() uintptr {
 	mask := make([]byte, dim*dim/8)
 	hMask, _, _ := procCreateBitmap.Call(dim, dim, 1, 1, uintptr(unsafe.Pointer(&mask[0])))
 	if hColor == 0 || hMask == 0 {
+		if hColor != 0 {
+			procDeleteObjectUI.Call(hColor)
+		}
+		if hMask != 0 {
+			procDeleteObjectUI.Call(hMask)
+		}
 		return 0
 	}
 	defer procDeleteObjectUI.Call(hColor)

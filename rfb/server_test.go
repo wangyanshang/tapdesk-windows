@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -388,13 +389,124 @@ func TestRFBServerGlobalIPv6AuthAndSlash64RateLimit(t *testing.T) {
 		_ = c.Close()
 	}
 
-	// 6th attempt from another /128 in the same /64 MUST be closed pre-banner due to lockout.
+	// 6th attempt from another /128 in the same /64 MUST receive explicit RFB 3.8 SecurityType=0 rejection.
 	lockedConn := ln.dialFrom(tcpAddr("2001:db8:beef:9::9999", 46099))
-	_ = lockedConn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	if n, err := lockedConn.Read(buf); err == nil || n != 0 {
-		t.Fatalf("locked /64 prefix should be closed pre-banner, got n=%d err=%v", n, err)
-	}
+	reason := readRFBRejection(t, lockedConn)
 	_ = lockedConn.Close()
+	if !strings.Contains(reason, "Too many attempts; try again in 15m") {
+		t.Fatalf("unexpected locked /64 rejection reason: %q", reason)
+	}
+}
+
+func readRFBRejection(t *testing.T, conn net.Conn) string {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	ver := make([]byte, len(ProtocolVersion))
+	if _, err := io.ReadFull(conn, ver); err != nil {
+		t.Fatalf("read RFB rejection banner (expected banner, not 0-byte EOF): %v", err)
+	}
+	if string(ver) != ProtocolVersion {
+		t.Fatalf("RFB rejection banner = %q, want %q", ver, ProtocolVersion)
+	}
+	var secType [1]byte
+	if _, err := io.ReadFull(conn, secType[:]); err != nil {
+		t.Fatalf("read RFB rejection security type: %v", err)
+	}
+	if secType[0] != 0 {
+		t.Fatalf("RFB rejection security type = %d, want 0", secType[0])
+	}
+	var lenBuf [4]byte
+	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+		t.Fatalf("read RFB rejection reason length: %v", err)
+	}
+	reasonLen := binary.BigEndian.Uint32(lenBuf[:])
+	if reasonLen == 0 || reasonLen > 512 {
+		t.Fatalf("unexpected RFB rejection reason length: %d", reasonLen)
+	}
+	reason := make([]byte, reasonLen)
+	if _, err := io.ReadFull(conn, reason); err != nil {
+		t.Fatalf("read RFB rejection reason body: %v", err)
+	}
+	// Server must close cleanly right after the reason string.
+	var tail [1]byte
+	if n, err := conn.Read(tail[:]); err != io.EOF || n != 0 {
+		t.Fatalf("expected clean EOF after rejection reason, got n=%d err=%v", n, err)
+	}
+	return string(reason)
+}
+
+func TestRFBServerRateLimitExplicitRejection(t *testing.T) {
+	now := time.Date(2027, 1, 2, 8, 0, 0, 0, time.UTC)
+	cfg := DefaultRateLimitConfig()
+	cfg.Now = func() time.Time { return now }
+	cfg.MaxPreAuthPerKey = 2
+	cfg.PreAuthDeadline = 5 * time.Second
+	limiter := NewAuthRateLimiter(cfg)
+
+	secret := "Xk92Pm4Q"
+	srv, err := NewServer(Config{
+		DesktopName: "Win11-RateLimit",
+		Secret:      secret,
+		Capturer:    capture.NewStubCapturer(64, 64),
+		AllowPeer:   IsAllowedRFBPeerAddr,
+		RateLimiter: limiter,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ln := newPipeListener()
+	srv.mu.Lock()
+	srv.listener = ln
+	srv.mu.Unlock()
+	srv.wg.Add(1)
+	go srv.acceptLoop(ln)
+	defer srv.Close()
+
+	// 1. per_key_preauth_limit: hold 2 unauthenticated handshakes open, 3rd must get RFB 3.8 + sec=0 + reason.
+	held := make([]net.Conn, 2)
+	ver := make([]byte, len(ProtocolVersion))
+	for i := range held {
+		c := ln.dialFrom(tcpAddr("192.168.31.50", 52000+i))
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := io.ReadFull(c, ver); err != nil || string(ver) != ProtocolVersion {
+			t.Fatalf("held[%d] banner failed: %q err=%v", i, ver, err)
+		}
+		held[i] = c
+	}
+
+	overflow := ln.dialFrom(tcpAddr("192.168.31.50", 52099))
+	overflowReason := readRFBRejection(t, overflow)
+	_ = overflow.Close()
+	if overflowReason != "Too many concurrent connection attempts; try again shortly" {
+		t.Fatalf("unexpected per_key_preauth_limit reason: %q", overflowReason)
+	}
+	if strings.Contains(overflowReason, secret) {
+		t.Fatalf("rejection reason leaked secret")
+	}
+
+	for _, c := range held {
+		_ = c.Close()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for limiter.GlobalPreAuthCount() > 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 2. locked_out: record max auth failures, then verify minute-rounded rejection without secret leakage.
+	key := RateLimitKey(tcpAddr("192.168.31.51", 53000))
+	for i := 0; i < cfg.MaxAuthFailures; i++ {
+		limiter.RecordAuthFailure(key)
+	}
+	now = now.Add(14*time.Minute + 20*time.Second) // 40s remaining -> rounds up to 1m
+	locked := ln.dialFrom(tcpAddr("192.168.31.51", 53001))
+	lockedReason := readRFBRejection(t, locked)
+	_ = locked.Close()
+	if lockedReason != "Too many attempts; try again in 1m" {
+		t.Fatalf("unexpected locked_out reason: %q", lockedReason)
+	}
+	if strings.Contains(lockedReason, secret) {
+		t.Fatalf("locked_out reason leaked secret")
+	}
 }
 
 func TestRFBServerPreAuthDeadlineClearedAfterAuth(t *testing.T) {

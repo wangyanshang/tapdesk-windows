@@ -61,8 +61,8 @@ func TestEnglishStringsZeroHanAndNoWebCN(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(en.WindowTitle, "1.1.2") || !strings.Contains(en.TrayTip, "1.1.2") {
-		t.Fatalf("expected version 1.1.2 in English titles, got %q / %q", en.WindowTitle, en.TrayTip)
+	if !strings.Contains(en.WindowTitle, "1.1.3") || !strings.Contains(en.TrayTip, "1.1.3") {
+		t.Fatalf("expected version 1.1.3 in English titles, got %q / %q", en.WindowTitle, en.TrayTip)
 	}
 	if !strings.Contains(strings.ToLower(en.LegacyHiddenHint), "passwordless") ||
 		!strings.Contains(strings.ToLower(en.LegacyHiddenHint), "qr") ||
@@ -82,7 +82,7 @@ func TestEnglishStringsZeroHanAndNoWebCN(t *testing.T) {
 
 func TestChineseStringsPopulatedAndNoWebCN(t *testing.T) {
 	zh := StringsFor(LocaleZH)
-	if !strings.Contains(zh.WindowTitle, "1.1.2") || !strings.Contains(zh.WindowTitle, "掌控电脑") {
+	if !strings.Contains(zh.WindowTitle, "1.1.3") || !strings.Contains(zh.WindowTitle, "掌控电脑") {
 		t.Fatalf("unexpected ZH WindowTitle: %q", zh.WindowTitle)
 	}
 	if !strings.Contains(zh.LegacyHiddenHint, "6 位") ||

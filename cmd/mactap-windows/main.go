@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -97,6 +98,25 @@ func main() {
 	}
 
 	netSnap := companion.InspectNetwork()
+	var netMu sync.RWMutex
+	cachedNet := netSnap
+	getNetSnap := func() companion.NetworkSnapshot {
+		netMu.RLock()
+		defer netMu.RUnlock()
+		return cachedNet
+	}
+	var autoStartMu sync.RWMutex
+	cachedStartAtLogin := ui.IsStartAtLoginEnabled()
+	getStartAtLogin := func() bool {
+		autoStartMu.RLock()
+		defer autoStartMu.RUnlock()
+		return cachedStartAtLogin
+	}
+	setStartAtLogin := func(v bool) {
+		autoStartMu.Lock()
+		cachedStartAtLogin = v
+		autoStartMu.Unlock()
+	}
 
 	// 1. Start built-in RFB 3.8 server (SecurityType 2 ONLY, :5900 with fallback :5901).
 	// Allows private/LAN/Tailscale/loopback plus global unicast IPv6 (2000::/3) protected by
@@ -234,6 +254,7 @@ func main() {
 		RFBPortProvider:       func() uint16 { return rfbPort },
 		CompanionPortProvider: func() uint16 { return compPort },
 		HandlePairingRequest:  handleMTP2,
+		Logf:                  log.Printf,
 		OnStateChange: func(connected bool) {
 			relayMu.Lock()
 			relayConnected = connected
@@ -289,6 +310,41 @@ func main() {
 		}
 	}()
 
+	// Background refresh for network interfaces and Start-at-Login registry state
+	// so UI snapshot reads and Win32 WM_PAINT never perform synchronous I/O.
+	go func() {
+		t := time.NewTicker(10 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-stopTick:
+				return
+			case <-t.C:
+				nextNet := companion.InspectNetwork()
+				nextAuto := ui.IsStartAtLoginEnabled()
+				changed := false
+
+				netMu.Lock()
+				if !networkSnapshotsEqual(cachedNet, nextNet) {
+					cachedNet = nextNet
+					changed = true
+				}
+				netMu.Unlock()
+
+				autoStartMu.Lock()
+				if cachedStartAtLogin != nextAuto {
+					cachedStartAtLogin = nextAuto
+					changed = true
+				}
+				autoStartMu.Unlock()
+
+				if changed {
+					notifyUI()
+				}
+			}
+		}
+	}()
+
 	// Async CLI detection refresh so Win32 WM_PAINT never blocks on subprocess checks.
 	if adeEngine != nil {
 		go func() {
@@ -321,7 +377,7 @@ func main() {
 	// 6. Native Win32 system tray + DPI-aware Pairing Card window
 	ctrl := ui.NewPlatformController(ui.Callbacks{
 		GetSnapshot: func() ui.StateSnapshot {
-			ns := companion.InspectNetwork()
+			ns := getNetSnap()
 			curRelayURL, fromEnv := getRelayURL()
 			uri, _ := pairing.URIPayload{
 				HostID:        state.HostID,
@@ -347,7 +403,7 @@ func main() {
 				RelayOverriddenByEnv: fromEnv,
 				RelayConnected:       getRelayConnected(),
 				PreventSleep:         powerSvc.IsAwakeLocked(),
-				StartAtLogin:         ui.IsStartAtLoginEnabled(),
+				StartAtLogin:         getStartAtLogin(),
 				Code:                 pairMgr.CurrentSnapshot(),
 				PairingURI:           uri,
 				RFBSecret:            state.RFBSecret,
@@ -392,11 +448,15 @@ func main() {
 			if powerSvc.SetAwake(next) == nil {
 				state.PreventSleep = next
 				_ = store.Save(state)
+				notifyUI()
 			}
 		},
 		ToggleStartAtLogin: func() {
-			next := !ui.IsStartAtLoginEnabled()
-			_ = ui.SetStartAtLogin(next)
+			next := !getStartAtLogin()
+			if ui.SetStartAtLogin(next) == nil {
+				setStartAtLogin(next)
+				notifyUI()
+			}
 		},
 		Quit: func() {},
 	}, *minimized)
@@ -415,4 +475,13 @@ func main() {
 	if err := ctrl.Run(); err != nil {
 		log.Fatalf("ui run failed: %v", err)
 	}
+}
+
+func networkSnapshotsEqual(a, b companion.NetworkSnapshot) bool {
+	return a.HostName == b.HostName &&
+		a.Username == b.Username &&
+		a.LANIP == b.LANIP &&
+		a.TailscaleIP == b.TailscaleIP &&
+		slices.Equal(a.LANHosts, b.LANHosts) &&
+		slices.Equal(a.IPv6Hosts, b.IPv6Hosts)
 }

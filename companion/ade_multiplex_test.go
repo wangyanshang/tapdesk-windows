@@ -83,7 +83,7 @@ func TestCompanionServerADEMultiplexingPushConcurrencyAndWindowsFocus(t *testing
 	defer srv.Close()
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 
-	// 1. Verify status advertises ade.v1 + windows.focus.v1 and version 1.1.2
+	// 1. Verify status advertises ade.v1 + windows.focus.v1 and version 1.1.3
 	nowTS := time.Now().Unix()
 	stResp := sendControlReq(t, addr, key, CompanionRequest{V: 2, ID: "st-ade-1", TS: nowTS, Op: "status"})
 	if !stResp.OK || stResp.Status == nil {

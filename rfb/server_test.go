@@ -400,13 +400,25 @@ func TestRFBServerGlobalIPv6AuthAndSlash64RateLimit(t *testing.T) {
 
 func readRFBRejection(t *testing.T, conn net.Conn) string {
 	t.Helper()
-	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	return readRFBRejectionWithDelay(t, conn, 0)
+}
+
+func readRFBRejectionWithDelay(t *testing.T, conn net.Conn, postBannerDelay time.Duration) string {
+	t.Helper()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	ver := make([]byte, len(ProtocolVersion))
 	if _, err := io.ReadFull(conn, ver); err != nil {
 		t.Fatalf("read RFB rejection banner (expected banner, not 0-byte EOF): %v", err)
 	}
 	if string(ver) != ProtocolVersion {
 		t.Fatalf("RFB rejection banner = %q, want %q", ver, ProtocolVersion)
+	}
+	// RFC 6143 §7.1.1: client replies with its 12-byte ProtocolVersion before reading security types.
+	if _, err := conn.Write([]byte(ProtocolVersion)); err != nil {
+		t.Fatalf("write client RFB ProtocolVersion: %v", err)
+	}
+	if postBannerDelay > 0 {
+		time.Sleep(postBannerDelay)
 	}
 	var secType [1]byte
 	if _, err := io.ReadFull(conn, secType[:]); err != nil {
@@ -427,7 +439,7 @@ func readRFBRejection(t *testing.T, conn net.Conn) string {
 	if _, err := io.ReadFull(conn, reason); err != nil {
 		t.Fatalf("read RFB rejection reason body: %v", err)
 	}
-	// Server must close cleanly right after the reason string.
+	// Server must close cleanly with EOF (no TCP RST / ECONNRESET) right after the reason string.
 	var tail [1]byte
 	if n, err := conn.Read(tail[:]); err != io.EOF || n != 0 {
 		t.Fatalf("expected clean EOF after rejection reason, got n=%d err=%v", n, err)
@@ -506,6 +518,140 @@ func TestRFBServerRateLimitExplicitRejection(t *testing.T) {
 	}
 	if strings.Contains(lockedReason, secret) {
 		t.Fatalf("locked_out reason leaked secret")
+	}
+}
+
+func TestRFBServerRateLimitRealTCPLoopback(t *testing.T) {
+	now := time.Date(2027, 1, 2, 9, 0, 0, 0, time.UTC)
+	cfg := DefaultRateLimitConfig()
+	cfg.Now = func() time.Time { return now }
+	cfg.MaxPreAuthPerKey = 2
+	cfg.PreAuthDeadline = 5 * time.Second
+	limiter := NewAuthRateLimiter(cfg)
+
+	srv, err := NewServer(Config{
+		DesktopName: "Win11-RealTCP-RateLimit",
+		Secret:      "Xk92Pm4Q",
+		Capturer:    capture.NewStubCapturer(64, 64),
+		AllowPeer:   IsAllowedRFBPeerAddr,
+		RateLimiter: limiter,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	port, err := srv.StartWithFallback(0, 0)
+	if err != nil {
+		t.Fatalf("StartWithFallback: %v", err)
+	}
+	defer srv.Close()
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+
+	// Sub-case A: per_key_preauth_limit over real loopback TCP (10 iterations with 5ms post-banner delay).
+	held := make([]net.Conn, cfg.MaxPreAuthPerKey)
+	ver := make([]byte, len(ProtocolVersion))
+	for i := range held {
+		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial held[%d]: %v", i, err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := io.ReadFull(c, ver); err != nil || string(ver) != ProtocolVersion {
+			t.Fatalf("held[%d] banner failed: %q err=%v", i, ver, err)
+		}
+		held[i] = c
+	}
+
+	for i := 0; i < 10; i++ {
+		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("per_key iter %d dial: %v", i, err)
+		}
+		reason := readRFBRejectionWithDelay(t, c, 5*time.Millisecond)
+		_ = c.Close()
+		if reason != "Too many concurrent connection attempts; try again shortly" {
+			t.Fatalf("per_key iter %d reason = %q", i, reason)
+		}
+	}
+
+	for _, c := range held {
+		_ = c.Close()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for limiter.GlobalPreAuthCount() > 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := limiter.GlobalPreAuthCount(); got != 0 {
+		t.Fatalf("expected GlobalPreAuthCount=0 after releasing held TCP conns, got %d", got)
+	}
+
+	// Sub-case B: locked_out over real loopback TCP (10 iterations with 5ms post-banner delay).
+	key := RateLimitKey(tcpAddr("127.0.0.1", 0))
+	for i := 0; i < cfg.MaxAuthFailures; i++ {
+		limiter.RecordAuthFailure(key)
+	}
+	for i := 0; i < 10; i++ {
+		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("locked_out iter %d dial: %v", i, err)
+		}
+		reason := readRFBRejectionWithDelay(t, c, 5*time.Millisecond)
+		_ = c.Close()
+		if reason != "Too many attempts; try again in 15m" {
+			t.Fatalf("locked_out iter %d reason = %q", i, reason)
+		}
+	}
+}
+
+func TestRFBServerRateLimitSilentPeerReleasesSlot(t *testing.T) {
+	cfg := DefaultRateLimitConfig()
+	limiter := NewAuthRateLimiter(cfg)
+	srv, err := NewServer(Config{
+		DesktopName: "Win11-SilentPeer",
+		Secret:      "Xk92Pm4Q",
+		Capturer:    capture.NewStubCapturer(64, 64),
+		AllowPeer:   IsAllowedRFBPeerAddr,
+		RateLimiter: limiter,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	port, err := srv.StartWithFallback(0, 0)
+	if err != nil {
+		t.Fatalf("StartWithFallback: %v", err)
+	}
+	defer srv.Close()
+
+	key := RateLimitKey(tcpAddr("127.0.0.1", 0))
+	for i := 0; i < cfg.MaxAuthFailures; i++ {
+		limiter.RecordAuthFailure(key)
+	}
+
+	c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial silent peer: %v", err)
+	}
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	ver := make([]byte, len(ProtocolVersion))
+	if _, err := io.ReadFull(c, ver); err != nil || string(ver) != ProtocolVersion {
+		t.Fatalf("silent peer banner failed: %q err=%v", ver, err)
+	}
+
+	start := time.Now()
+	var tail [1]byte
+	if n, err := c.Read(tail[:]); err != io.EOF || n != 0 {
+		t.Fatalf("expected clean EOF on silent peer timeout, got n=%d err=%v", n, err)
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("silent peer rejection took %v, want < 1s", elapsed)
+	}
+
+	deadline := time.Now().Add(250 * time.Millisecond)
+	for len(srv.rejectSem) > 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := len(srv.rejectSem); got != 0 {
+		t.Fatalf("expected rejectSem released (len=0), got %d", got)
 	}
 }
 

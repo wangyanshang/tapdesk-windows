@@ -344,17 +344,115 @@ func TestHostClientDialErrorLoggingRedactedAndRateLimited(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 
 	logMu.Lock()
-	defer logMu.Unlock()
 	if len(logs) != 1 {
-		t.Fatalf("expected rate-limited dial log count = 1, got %d: %v", len(logs), logs)
+		got := append([]string(nil), logs...)
+		logMu.Unlock()
+		t.Fatalf("expected rate-limited dial log count = 1, got %d: %v", len(got), got)
 	}
+	firstLog := logs[0]
+	logMu.Unlock()
 	for _, leak := range []string{"NEVER_LOG_ME", "NO_TOKEN", "hostId="} {
-		if strings.Contains(logs[0], leak) {
-			t.Fatalf("dial log leaked %q: %q", leak, logs[0])
+		if strings.Contains(firstLog, leak) {
+			t.Fatalf("dial log leaked %q: %q", leak, firstLog)
 		}
 	}
-	if !strings.Contains(logs[0], "dial failed kind=control") {
-		t.Fatalf("unexpected dial log message: %q", logs[0])
+	if !strings.Contains(firstLog, "dial failed kind=control") {
+		t.Fatalf("unexpected dial log message: %q", firstLog)
+	}
+
+	// Verify per-(kind, safeURL) suppression isolation: tunnel failure on identical safeURL logs immediately
+	// without being suppressed by control, while repeat tunnel/control failures are suppressed independently.
+	wsBase := strings.Replace(failSrv.URL, "http://", "ws://", 1)
+	hc.logDialError("tunnel", wsBase+"/ws/host?auth=NO_TUN_AUTH", errors.New("tunnel dial failed"))
+	hc.logDialError("tunnel", wsBase+"/ws/host?auth=NO_TUN_AUTH", errors.New("tunnel dial failed"))
+	hc.logDialError("control", wsBase+"/ws/host?hostId=X", errors.New("control dial failed"))
+	hc.logDialError("tunnel", wsBase+"/ws/host?auth=NO_TUN_AUTH", errors.New("tunnel dial failed"))
+	logMu.Lock()
+	defer logMu.Unlock()
+	if len(logs) != 2 {
+		t.Fatalf("expected 2 distinct (kind, safeURL) dial logs, got %d: %v", len(logs), logs)
+	}
+	if !strings.Contains(logs[1], "kind=tunnel") || strings.Contains(logs[1], "NO_TUN_AUTH") {
+		t.Fatalf("unexpected tunnel dial log: %q", logs[1])
+	}
+}
+
+func TestHostClientDialAttemptContextStalledProxyCancel(t *testing.T) {
+	stalledProxy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen stalled proxy: %v", err)
+	}
+	defer stalledProxy.Close()
+
+	acceptedCh := make(chan struct{}, 1)
+	proxyClosedCh := make(chan struct{}, 1)
+	go func() {
+		conn, err := stalledProxy.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		select {
+		case acceptedCh <- struct{}{}:
+		default:
+		}
+		_, _ = io.Copy(io.Discard, conn)
+		select {
+		case proxyClosedCh <- struct{}{}:
+		default:
+		}
+	}()
+
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	hc := NewHostClient(HostClientConfig{
+		BaseURL:   DefaultRelayBaseURL,
+		HostID:    "11111111-2222-3333-4444-555555555555",
+		SharedKey: key,
+		Logf:      func(string, ...any) {},
+	})
+	proxyURL, err := url.Parse("http://" + stalledProxy.Addr().String())
+	if err != nil {
+		t.Fatalf("parse proxy URL: %v", err)
+	}
+	hc.dialer.Proxy = http.ProxyURL(proxyURL)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		conn, derr := hc.dialAttemptContext(ctx, "ws://example.invalid/ws/host")
+		if conn != nil {
+			_ = conn.Close()
+		}
+		errCh <- derr
+	}()
+
+	select {
+	case <-acceptedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("stalled proxy never received dial attempt")
+	}
+
+	start := time.Now()
+	cancel()
+
+	select {
+	case derr := <-errCh:
+		if derr == nil {
+			t.Fatalf("expected error from canceled dialAttemptContext")
+		}
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			t.Fatalf("dialAttemptContext cancel took %v, want < 1s", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("dialAttemptContext did not unblock after cancel")
+	}
+
+	select {
+	case <-proxyClosedCh:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("stalled proxy socket was not closed within 1s after cancel")
 	}
 }
 

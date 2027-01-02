@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -110,6 +111,8 @@ const (
 	wmTimer         = 0x0113
 	wmLButtonUp     = 0x0202
 	wmRButtonUp     = 0x0205
+	wmEnterSizeMove = 0x0231
+	wmExitSizeMove  = 0x0232
 	wmDpiChanged    = 0x02E0
 	wmApp           = 0x8000
 	wmTrayIcon      = wmApp + 1
@@ -121,6 +124,7 @@ const (
 	swShow    = 5
 	swRestore = 9
 
+	swpNoMove     = 0x0002
 	swpNoZOrder   = 0x0004
 	swpNoActivate = 0x0010
 
@@ -261,21 +265,24 @@ var (
 type Win32Controller struct {
 	cb               Callbacks
 	startMinimized   bool
-	locale           Locale
-	str              Strings
-	hwnd             uintptr
-	windowStyle      uintptr
-	hIcon            uintptr
-	btnCopyCode      uintptr
-	btnRefreshCode   uintptr
-	btnToggleLegacy  uintptr
-	btnCopyLegacy    uintptr
-	editRelayURL     uintptr
-	btnApplyRelay    uintptr
-	btnResetRelay    uintptr
-	showLegacySecret bool
-	dpi              int32
-	layout           CardLayout
+	locale             Locale
+	str                Strings
+	hwnd               atomic.Uintptr
+	windowStyle        uintptr
+	hIcon              uintptr
+	btnCopyCode        uintptr
+	btnRefreshCode     uintptr
+	btnToggleLegacy    uintptr
+	btnCopyLegacy      uintptr
+	editRelayURL       uintptr
+	btnApplyRelay      uintptr
+	btnResetRelay      uintptr
+	showLegacySecret   bool
+	inSizeMove         bool
+	needsPostMoveClamp bool
+	inDPIChange        bool
+	dpi                int32
+	layout             CardLayout
 
 	// Cached GDI handles (created once / refreshed on WM_DPICHANGED, deleted on wmDestroy).
 	brushBg       uintptr
@@ -375,7 +382,8 @@ func (w *Win32Controller) Run() error {
 	if hwnd == 0 {
 		return fmt.Errorf("CreateWindowExW failed: %v", err)
 	}
-	w.hwnd = hwnd
+	w.setHWND(hwnd)
+	defer w.setHWND(0)
 
 	if procGetDpiForWindow.Find() == nil {
 		if d, _, _ := procGetDpiForWindow.Call(hwnd); d >= uintptr(BaseDPI) {
@@ -436,15 +444,23 @@ func (w *Win32Controller) Run() error {
 	return nil
 }
 
+func (w *Win32Controller) getHWND() uintptr {
+	return w.hwnd.Load()
+}
+
+func (w *Win32Controller) setHWND(hwnd uintptr) {
+	w.hwnd.Store(hwnd)
+}
+
 func (w *Win32Controller) NotifyUpdate() {
-	if w.hwnd != 0 {
-		procPostMessageW.Call(w.hwnd, wmRefreshUI, 0, 0)
+	if hwnd := w.getHWND(); hwnd != 0 {
+		procPostMessageW.Call(hwnd, wmRefreshUI, 0, 0)
 	}
 }
 
 func (w *Win32Controller) Close() {
-	if w.hwnd != 0 {
-		procPostMessageW.Call(w.hwnd, wmDestroy, 0, 0)
+	if hwnd := w.getHWND(); hwnd != 0 {
+		procPostMessageW.Call(hwnd, wmDestroy, 0, 0)
 	}
 }
 
@@ -496,14 +512,15 @@ func (w *Win32Controller) snapshotLoop() {
 		if hadSnap {
 			diff = DiffSnapshots(prev, next)
 		}
-		if w.hwnd == 0 {
+		hwnd := w.getHWND()
+		if hwnd == 0 {
 			continue
 		}
 		switch diff {
 		case SnapshotDiffFull:
-			procPostMessageW.Call(w.hwnd, wmSnapFull, 0, 0)
+			procPostMessageW.Call(hwnd, wmSnapFull, 0, 0)
 		case SnapshotDiffCountdownOnly:
-			procPostMessageW.Call(w.hwnd, wmSnapCountdown, 0, 0)
+			procPostMessageW.Call(hwnd, wmSnapCountdown, 0, 0)
 		}
 	}
 }
@@ -515,25 +532,27 @@ func (w *Win32Controller) getCachedSnapshot() StateSnapshot {
 }
 
 func (w *Win32Controller) isWindowVisible() bool {
-	if w.hwnd == 0 {
+	hwnd := w.getHWND()
+	if hwnd == 0 {
 		return false
 	}
-	r, _, _ := procIsWindowVisible.Call(w.hwnd)
+	r, _, _ := procIsWindowVisible.Call(hwnd)
 	return r != 0
 }
 
 func (w *Win32Controller) invalidateFull() {
-	if w.hwnd != 0 {
-		procInvalidateRect.Call(w.hwnd, 0, 0)
+	if hwnd := w.getHWND(); hwnd != 0 {
+		procInvalidateRect.Call(hwnd, 0, 0)
 	}
 }
 
 func (w *Win32Controller) invalidateRect(r LayoutRect) {
-	if w.hwnd == 0 {
+	hwnd := w.getHWND()
+	if hwnd == 0 {
 		return
 	}
 	rc := rect{left: r.Left, top: r.Top, right: r.Right, bottom: r.Bottom}
-	procInvalidateRect.Call(w.hwnd, uintptr(unsafe.Pointer(&rc)), 0)
+	procInvalidateRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)), 0)
 }
 
 func (w *Win32Controller) measureNonClientFrame(style, exStyle uintptr, dpi int32) (int32, int32) {
@@ -566,8 +585,8 @@ func (w *Win32Controller) getWorkArea(hint *rect) LayoutRect {
 		var hMon uintptr
 		if hint != nil && procMonitorFromRect.Find() == nil {
 			hMon, _, _ = procMonitorFromRect.Call(uintptr(unsafe.Pointer(hint)), monitorDefaultToNearest)
-		} else if w.hwnd != 0 && procMonitorFromWindow.Find() == nil {
-			hMon, _, _ = procMonitorFromWindow.Call(w.hwnd, monitorDefaultToNearest)
+		} else if hwnd := w.getHWND(); hwnd != 0 && procMonitorFromWindow.Find() == nil {
+			hMon, _, _ = procMonitorFromWindow.Call(hwnd, monitorDefaultToNearest)
 		}
 		if hMon != 0 {
 			var mi monitorInfo
@@ -694,6 +713,7 @@ func (w *Win32Controller) destroyGDIResources() {
 }
 
 func (w *Win32Controller) createControls(hInst uintptr) {
+	parentHWND := w.getHWND()
 	btnClass, _ := syscall.UTF16PtrFromString("BUTTON")
 	makeBtn := func(text string, id uintptr, r LayoutRect) uintptr {
 		t, _ := syscall.UTF16PtrFromString(text)
@@ -703,7 +723,7 @@ func (w *Win32Controller) createControls(hInst uintptr) {
 			uintptr(unsafe.Pointer(t)),
 			wsChild|wsVisible|wsTabStop|bsPushButton,
 			uintptr(r.Left), uintptr(r.Top), uintptr(r.Width()), uintptr(r.Height()),
-			w.hwnd, id, hInst, 0,
+			parentHWND, id, hInst, 0,
 		)
 		if h != 0 && w.fontButton != 0 {
 			procSendMessageW.Call(h, wmSetFont, w.fontButton, 1)
@@ -726,7 +746,7 @@ func (w *Win32Controller) createControls(hInst uintptr) {
 		wsChild|wsVisible|wsTabStop|wsBorder|esAutoHScroll,
 		uintptr(l.EditRelayURL.Left), uintptr(l.EditRelayURL.Top),
 		uintptr(l.EditRelayURL.Width()), uintptr(l.EditRelayURL.Height()),
-		w.hwnd, idEditRelayURL, hInst, 0,
+		parentHWND, idEditRelayURL, hInst, 0,
 	)
 	if w.editRelayURL != 0 && w.fontSmall != 0 {
 		procSendMessageW.Call(w.editRelayURL, wmSetFont, w.fontSmall, 1)
@@ -790,7 +810,7 @@ func (w *Win32Controller) applyRelayURL(raw string) {
 func (w *Win32Controller) addTrayIcon() {
 	var nid notifyIconDataW
 	nid.cbSize = uint32(unsafe.Sizeof(nid))
-	nid.hWnd = w.hwnd
+	nid.hWnd = w.getHWND()
 	nid.uID = 1
 	nid.uFlags = nifMsg | nifIcon | nifTip
 	nid.uCallbackMessage = wmTrayIcon
@@ -803,7 +823,7 @@ func (w *Win32Controller) addTrayIcon() {
 func (w *Win32Controller) removeTrayIcon() {
 	var nid notifyIconDataW
 	nid.cbSize = uint32(unsafe.Sizeof(nid))
-	nid.hWnd = w.hwnd
+	nid.hWnd = w.getHWND()
 	nid.uID = 1
 	procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
 }
@@ -842,47 +862,123 @@ func (w *Win32Controller) showTrayMenu() {
 	procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
 	addItem(idMenuQuit, w.str.MenuQuit, false)
 
+	hwnd := w.getHWND()
+	if hwnd == 0 {
+		return
+	}
 	var pt point
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
-	procSetForegroundWindowUI.Call(w.hwnd)
-	procTrackPopupMenu.Call(hMenu, tpmRightBtn|tpmBottom, uintptr(pt.x), uintptr(pt.y), 0, w.hwnd, 0)
+	procSetForegroundWindowUI.Call(hwnd)
+	procTrackPopupMenu.Call(hMenu, tpmRightBtn|tpmBottom, uintptr(pt.x), uintptr(pt.y), 0, hwnd, 0)
 }
 
 func (w *Win32Controller) handleDPIChanged(newDPI int32) {
+	if w.inDPIChange {
+		return
+	}
+	w.inDPIChange = true
+	defer func() { w.inDPIChange = false }()
+
+	hwnd := w.getHWND()
+	if hwnd == 0 {
+		return
+	}
 	if newDPI < BaseDPI {
 		newDPI = BaseDPI
 	}
-	var curRC rect
-	procGetWindowRect.Call(w.hwnd, uintptr(unsafe.Pointer(&curRC)))
-	workArea := w.getWorkArea(&curRC)
 	ncW, ncH := w.measureNonClientFrame(w.windowStyle, 0, newDPI)
 	w.dpi = newDPI
+
+	if w.inSizeMove {
+		// During an interactive drag across mixed-DPI monitors, resolve the target monitor
+		// under the cursor (1x1 rect) and pass SWP_NOMOVE so the OS drag loop retains ownership
+		// of window position (preventing snap-back / reverse WM_DPICHANGED ping-pong).
+		var pt point
+		procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+		ptRC := rect{left: pt.x, top: pt.y, right: pt.x + 1, bottom: pt.y + 1}
+		workArea := w.getWorkArea(&ptRC)
+		w.layout = ComputeCardLayout(w.dpi, workArea, ncW, ncH)
+		w.recreateFonts()
+		w.repositionControls()
+		procSetWindowPos.Call(
+			hwnd, 0,
+			0, 0,
+			uintptr(w.layout.OuterWidth), uintptr(w.layout.OuterHeight),
+			swpNoZOrder|swpNoActivate|swpNoMove,
+		)
+		w.needsPostMoveClamp = true
+		w.invalidateFull()
+		return
+	}
+
+	var curRC rect
+	procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&curRC)))
+	workArea := w.getWorkArea(&curRC)
 	w.layout = ComputeCardLayout(w.dpi, workArea, ncW, ncH)
 	posX, posY := ClampWindowOrigin(curRC.left, curRC.top, w.layout.OuterWidth, w.layout.OuterHeight, workArea)
 	w.layout.WindowX = posX
 	w.layout.WindowY = posY
+	w.recreateFonts()
+	w.repositionControls()
 	procSetWindowPos.Call(
-		w.hwnd, 0,
+		hwnd, 0,
 		uintptr(posX), uintptr(posY),
 		uintptr(w.layout.OuterWidth), uintptr(w.layout.OuterHeight),
 		swpNoZOrder|swpNoActivate,
 	)
-	w.recreateFonts()
-	w.repositionControls()
+	w.invalidateFull()
+}
+
+func (w *Win32Controller) handleExitSizeMove() {
+	w.inSizeMove = false
+	if !w.needsPostMoveClamp {
+		return
+	}
+	w.needsPostMoveClamp = false
+
+	hwnd := w.getHWND()
+	if hwnd == 0 {
+		return
+	}
+	var curRC rect
+	procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&curRC)))
+	workArea := w.getWorkArea(&curRC)
+	ncW, ncH := w.measureNonClientFrame(w.windowStyle, 0, w.dpi)
+	prevLayout := w.layout
+	w.layout = ComputeCardLayout(w.dpi, workArea, ncW, ncH)
+	if w.layout.EffectiveDPI != prevLayout.EffectiveDPI ||
+		w.layout.OuterWidth != prevLayout.OuterWidth ||
+		w.layout.OuterHeight != prevLayout.OuterHeight {
+		w.recreateFonts()
+		w.repositionControls()
+	}
+	posX, posY := ClampWindowOrigin(curRC.left, curRC.top, w.layout.OuterWidth, w.layout.OuterHeight, workArea)
+	w.layout.WindowX = posX
+	w.layout.WindowY = posY
+	procSetWindowPos.Call(
+		hwnd, 0,
+		uintptr(posX), uintptr(posY),
+		uintptr(w.layout.OuterWidth), uintptr(w.layout.OuterHeight),
+		swpNoZOrder|swpNoActivate,
+	)
 	w.invalidateFull()
 }
 
 func (w *Win32Controller) paintCard() {
+	hwnd := w.getHWND()
+	if hwnd == 0 {
+		return
+	}
 	snap := w.getCachedSnapshot()
 	var ps paintStruct
-	hdc, _, _ := procBeginPaint.Call(w.hwnd, uintptr(unsafe.Pointer(&ps)))
+	hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 	if hdc == 0 {
 		return
 	}
-	defer procEndPaint.Call(w.hwnd, uintptr(unsafe.Pointer(&ps)))
+	defer procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 
 	var clientRC rect
-	procGetClientRect.Call(w.hwnd, uintptr(unsafe.Pointer(&clientRC)))
+	procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&clientRC)))
 	cw := clientRC.right - clientRC.left
 	ch := clientRC.bottom - clientRC.top
 	if cw <= 0 || ch <= 0 {
@@ -1099,6 +1195,12 @@ func win32WndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			return 1
 		case wmPaint:
 			w.paintCard()
+			return 0
+		case wmEnterSizeMove:
+			w.inSizeMove = true
+			return 0
+		case wmExitSizeMove:
+			w.handleExitSizeMove()
 			return 0
 		case wmDpiChanged:
 			w.handleDPIChanged(int32(wParam & 0xFFFF))

@@ -132,7 +132,7 @@ func TestDIPMinimumDimensionsAndGaps(t *testing.T) {
 }
 
 func TestLayoutDisjointContainmentAndWorkAreaAcrossDPIs(t *testing.T) {
-	dpis := []int32{96, 120, 144, 168} // 100%, 125%, 150%, 175%
+	dpis := []int32{96, 120, 144, 168, 192} // 100%, 125%, 150%, 175%, 200%
 	monitors := []struct {
 		name  string
 		fullW int32
@@ -236,7 +236,7 @@ func TestLayoutDisjointContainmentAndWorkAreaAcrossDPIs(t *testing.T) {
 }
 
 func TestTextFitsAcrossLocalesAndDPIs(t *testing.T) {
-	dpis := []int32{96, 120, 144, 168}
+	dpis := []int32{96, 120, 144, 168, 192}
 	locales := []Locale{LocaleZH, LocaleEN}
 
 	for _, loc := range locales {

@@ -93,24 +93,34 @@ type relayEnvelope struct {
 	Target    string `json:"target"`
 }
 
+type dialLogKey struct {
+	kind    string
+	safeURL string
+}
+
+type dialLogState struct {
+	lastAt     time.Time
+	suppressed int
+}
+
+const maxDialLogStates = 32
+
 // HostClient maintains persistent /ws/host signaling, cloud MTP2 pairing, and MT3E E2EE tunnels.
 type HostClient struct {
 	cfg         HostClientConfig
 	dialer      *websocket.Dialer
 	reconnectCh chan struct{}
 
-	mu                 sync.Mutex
-	ctx                context.Context
-	cancel             context.CancelFunc
-	attemptCancel      context.CancelFunc
-	urlGen             uint64
-	ctrlConn           *websocket.Conn
-	ctrlWrite          sync.Mutex
-	connected          bool
-	lastDialLogAt      time.Time
-	lastDialLogURL     string
-	suppressedDialLogs int
-	wg                 sync.WaitGroup
+	mu            sync.Mutex
+	ctx           context.Context
+	cancel        context.CancelFunc
+	attemptCancel context.CancelFunc
+	urlGen        uint64
+	ctrlConn      *websocket.Conn
+	ctrlWrite     sync.Mutex
+	connected     bool
+	dialLogStates map[dialLogKey]*dialLogState
+	wg            sync.WaitGroup
 }
 
 var (
@@ -151,9 +161,7 @@ func (c *HostClient) logf(format string, args ...any) {
 
 func (c *HostClient) resetDialLogState() {
 	c.mu.Lock()
-	c.lastDialLogAt = time.Time{}
-	c.lastDialLogURL = ""
-	c.suppressedDialLogs = 0
+	clear(c.dialLogStates)
 	c.mu.Unlock()
 }
 
@@ -163,6 +171,7 @@ func (c *HostClient) logDialError(kind, rawURL string, err error) {
 	}
 	safeURL := RedactURLForLog(rawURL)
 	safeErr := sanitizeDialError(err)
+	key := dialLogKey{kind: kind, safeURL: safeURL}
 	now := time.Now()
 
 	c.mu.Lock()
@@ -170,15 +179,26 @@ func (c *HostClient) logDialError(kind, rawURL string, err error) {
 	if interval <= 0 {
 		interval = 60 * time.Second
 	}
-	if safeURL == c.lastDialLogURL && !c.lastDialLogAt.IsZero() && now.Sub(c.lastDialLogAt) < interval {
-		c.suppressedDialLogs++
+	if c.dialLogStates == nil {
+		c.dialLogStates = make(map[dialLogKey]*dialLogState)
+	}
+	st, ok := c.dialLogStates[key]
+	if ok && !st.lastAt.IsZero() && now.Sub(st.lastAt) < interval {
+		st.suppressed++
 		c.mu.Unlock()
 		return
 	}
-	suppressed := c.suppressedDialLogs
-	c.lastDialLogAt = now
-	c.lastDialLogURL = safeURL
-	c.suppressedDialLogs = 0
+	var suppressed int
+	if ok {
+		suppressed = st.suppressed
+		st.lastAt = now
+		st.suppressed = 0
+	} else {
+		if len(c.dialLogStates) >= maxDialLogStates {
+			clear(c.dialLogStates)
+		}
+		c.dialLogStates[key] = &dialLogState{lastAt: now}
+	}
 	c.mu.Unlock()
 
 	if suppressed > 0 {
@@ -226,8 +246,9 @@ func NewHostClient(cfg HostClientConfig) *HostClient {
 		cfg.Logf = log.Printf
 	}
 	return &HostClient{
-		cfg:         cfg,
-		reconnectCh: make(chan struct{}, 1),
+		cfg:           cfg,
+		reconnectCh:   make(chan struct{}, 1),
+		dialLogStates: make(map[dialLogKey]*dialLogState),
 		dialer: &websocket.Dialer{
 			Proxy:            http.ProxyFromEnvironment,
 			HandshakeTimeout: 12 * time.Second,
@@ -311,9 +332,7 @@ func (c *HostClient) SetBaseURL(newBaseURL string) {
 	}
 	c.cfg.BaseURL = trimmed
 	c.urlGen++
-	c.lastDialLogAt = time.Time{}
-	c.lastDialLogURL = ""
-	c.suppressedDialLogs = 0
+	clear(c.dialLogStates)
 	attemptCancel := c.attemptCancel
 	conn := c.ctrlConn
 	c.mu.Unlock()
@@ -618,12 +637,20 @@ func (c *HostClient) dialAttemptContext(attemptCtx context.Context, wsURL string
 		}
 	})
 
+	var finishOnce sync.Once
+	finishDial := func() {
+		finishOnce.Do(func() {
+			dialConnMu.Lock()
+			dialFinished = true
+			dialConn = nil
+			dialConnMu.Unlock()
+			stopCancel()
+		})
+	}
+	defer finishDial()
+
 	conn, _, err := dialerCopy.DialContext(attemptCtx, wsURL, nil)
-	dialConnMu.Lock()
-	dialFinished = true
-	dialConn = nil
-	dialConnMu.Unlock()
-	stopCancel()
+	finishDial()
 	if err != nil {
 		return nil, err
 	}
@@ -641,7 +668,7 @@ func (c *HostClient) handleIncomingPair(ctx context.Context, sessionID string) {
 	if err != nil {
 		return
 	}
-	pairWS, _, err := c.dialer.DialContext(ctx, wsURL, nil)
+	pairWS, err := c.dialAttemptContext(ctx, wsURL)
 	if err != nil {
 		if ctx.Err() == nil {
 			c.logDialError("pair", wsURL, err)
@@ -711,7 +738,7 @@ func (c *HostClient) handleIncomingTunnel(ctx context.Context, sessionID, target
 	if err != nil {
 		return
 	}
-	tunWS, _, err := c.dialer.DialContext(ctx, wsURL, nil)
+	tunWS, err := c.dialAttemptContext(ctx, wsURL)
 	if err != nil {
 		if ctx.Err() == nil {
 			c.logDialError("tunnel", wsURL, err)

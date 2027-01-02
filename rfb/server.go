@@ -294,17 +294,18 @@ func formatRateLimitReason(reason string, lockoutRem time.Duration) string {
 	}
 }
 
-func buildRFBRejectionPacket(reason string) []byte {
-	pkt := make([]byte, len(ProtocolVersion)+1+4+len(reason))
-	copy(pkt[0:len(ProtocolVersion)], ProtocolVersion)
-	pkt[len(ProtocolVersion)] = 0 // SecurityType 0 = connection failed / invalid
-	binary.BigEndian.PutUint32(pkt[len(ProtocolVersion)+1:len(ProtocolVersion)+5], uint32(len(reason)))
-	copy(pkt[len(ProtocolVersion)+5:], reason)
-	return pkt
+func buildRFBRejectionBody(reason string) []byte {
+	body := make([]byte, 1+4+len(reason))
+	body[0] = 0 // SecurityType 0 = connection failed / invalid
+	binary.BigEndian.PutUint32(body[1:5], uint32(len(reason)))
+	copy(body[5:], reason)
+	return body
 }
 
-// sendRateLimitRejection writes a standard RFB 3.8 banner + SecurityType 0 + length-prefixed
-// reason string with a strict 1s write deadline before closing, avoiding a 0-byte TCP EOF.
+// sendRateLimitRejection completes the minimal RFC 6143 §7.1.1/§7.1.2 version exchange
+// (server banner -> client ProtocolVersion -> SecurityType 0 + length-prefixed reason),
+// then performs a graceful TCP half-close (CloseWrite + brief drain) so peers receive the
+// rejection reason and clean EOF instead of TCP RST / ECONNRESET.
 func (s *Server) sendRateLimitRejection(conn net.Conn, reason string) {
 	select {
 	case s.rejectSem <- struct{}{}:
@@ -322,7 +323,7 @@ func (s *Server) sendRateLimitRejection(conn net.Conn, reason string) {
 	s.conns[conn] = struct{}{}
 	s.mu.Unlock()
 
-	pkt := buildRFBRejectionPacket(reason)
+	body := buildRFBRejectionBody(reason)
 	s.wg.Add(1)
 	go func(c net.Conn) {
 		defer s.wg.Done()
@@ -333,11 +334,57 @@ func (s *Server) sendRateLimitRejection(conn net.Conn, reason string) {
 			_ = c.Close()
 			<-s.rejectSem
 		}()
-		if tcp, ok := c.(*net.TCPConn); ok {
+		tcp, isTCP := c.(*net.TCPConn)
+		if isTCP {
 			_ = tcp.SetNoDelay(true)
 		}
-		_ = c.SetWriteDeadline(time.Now().Add(1 * time.Second))
-		_, _ = c.Write(pkt)
+		overallDeadline := time.Now().Add(1200 * time.Millisecond)
+		_ = c.SetDeadline(overallDeadline)
+
+		// 1. Write 12-byte server ProtocolVersion banner.
+		if _, err := c.Write([]byte(ProtocolVersion)); err != nil {
+			return
+		}
+
+		// 2. Read client's 12-byte ProtocolVersion under a short capped deadline
+		//    so silent scanners expire quickly without stalling rejectSem.
+		readDL := time.Now().Add(400 * time.Millisecond)
+		if readDL.After(overallDeadline) {
+			readDL = overallDeadline
+		}
+		_ = c.SetReadDeadline(readDL)
+		var clientVer [12]byte
+		if _, err := io.ReadFull(c, clientVer[:]); err != nil {
+			return
+		}
+		if !bytes.HasPrefix(clientVer[:], []byte("RFB ")) {
+			return
+		}
+
+		// 3. Write SecurityType 0 + 4-byte BE reason length + reason string.
+		_ = c.SetWriteDeadline(overallDeadline)
+		if _, err := c.Write(body); err != nil {
+			return
+		}
+
+		// 4. Graceful half-close and short drain to avoid RFC 1122 RST on unread data.
+		if isTCP {
+			_ = tcp.CloseWrite()
+			drainDL := time.Now().Add(250 * time.Millisecond)
+			if drainDL.After(overallDeadline) {
+				drainDL = overallDeadline
+			}
+			_ = tcp.SetReadDeadline(drainDL)
+			var drain [64]byte
+			total := 0
+			for total < len(drain) {
+				n, err := tcp.Read(drain[total:])
+				total += n
+				if err != nil {
+					break
+				}
+			}
+		}
 	}(conn)
 }
 

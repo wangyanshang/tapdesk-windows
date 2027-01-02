@@ -6,12 +6,17 @@ import (
 	"time"
 )
 
-// Frame holds a tightly packed 32-bit BGRA/BGRX framebuffer ([B, G, R, X] per pixel).
+// Frame holds a tightly packed 32-bit BGRA/BGRX framebuffer ([B, G, R, X] per pixel)
+// together with the captured monitor's virtual-desktop origin and logical desktop dimensions.
 type Frame struct {
-	Width  int
-	Height int
-	Stride int    // bytes per row (>= Width*4)
-	Pixels []byte // len >= Height*Stride
+	Width    int
+	Height   int
+	Stride   int    // bytes per row (>= Width*4)
+	Pixels   []byte // len >= Height*Stride
+	OriginX  int    // Virtual-desktop origin X of captured monitor (default 0)
+	OriginY  int    // Virtual-desktop origin Y of captured monitor (default 0)
+	DesktopW int    // Captured monitor virtual-desktop width (0 => Width)
+	DesktopH int    // Captured monitor virtual-desktop height (0 => Height)
 }
 
 // Rect is a dirty rectangle in framebuffer pixel coordinates.
@@ -43,10 +48,14 @@ func (f *Frame) Clone() *Frame {
 		}
 	}
 	return &Frame{
-		Width:  f.Width,
-		Height: f.Height,
-		Stride: rowBytes,
-		Pixels: dst,
+		Width:    f.Width,
+		Height:   f.Height,
+		Stride:   rowBytes,
+		Pixels:   dst,
+		OriginX:  f.OriginX,
+		OriginY:  f.OriginY,
+		DesktopW: f.DesktopW,
+		DesktopH: f.DesktopH,
 	}
 }
 

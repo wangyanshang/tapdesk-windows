@@ -140,6 +140,7 @@ func TestLayoutDisjointContainmentAndWorkAreaAcrossDPIs(t *testing.T) {
 	}{
 		{name: "1080p", fullW: 1920, fullH: 1080},
 		{name: "1440p", fullW: 2560, fullH: 1440},
+		{name: "4K", fullW: 3840, fullH: 2160},
 	}
 
 	for _, mon := range monitors {
@@ -182,6 +183,7 @@ func TestLayoutDisjointContainmentAndWorkAreaAcrossDPIs(t *testing.T) {
 				{"BtnToggleLegacy", l.BtnToggleLegacy},
 				{"BtnCopyLegacy", l.BtnCopyLegacy},
 				{"RelayCardBox", l.RelayCardBox},
+				{"BtnRestartAdmin", l.BtnRestartAdmin},
 				{"ScopeNote", l.ScopeNote},
 			}
 			assertNoOverlap(t, tag+"/topLevel", topLevel)
@@ -260,6 +262,10 @@ func TestTextFitsAcrossLocalesAndDPIs(t *testing.T) {
 				{"BtnCopyLegacy", str.BtnCopyLegacy, l.BtnCopyLegacy},
 				{"BtnApplyRelay", str.BtnApplyRelay, l.BtnApplyRelay},
 				{"BtnDefaultRelay", str.BtnDefaultRelay, l.BtnResetRelay},
+				{"BtnCopiedCode", str.BtnCopied, l.BtnCopyCode},
+				{"BtnCopiedLegacy", str.BtnCopied, l.BtnCopyLegacy},
+				{"BtnRestartAdmin", str.BtnRestartAdmin, l.BtnRestartAdmin},
+				{"BtnAlreadyAdmin", str.BtnAlreadyAdmin, l.BtnRestartAdmin},
 			}
 			for _, b := range buttons {
 				needW := estimateTextWidthPx(b.text, l.Fonts.Button) + pad
@@ -355,6 +361,7 @@ func TestDiffSnapshots(t *testing.T) {
 		"rateLimited":    func(s *StateSnapshot) { s.Code.IsRateLimited = true },
 		"agentReady":     func(s *StateSnapshot) { s.AgentReady = false },
 		"startAtLogin":   func(s *StateSnapshot) { s.StartAtLogin = true },
+		"isElevated":     func(s *StateSnapshot) { s.IsElevated = true },
 	} {
 		next := base
 		mutate(&next)

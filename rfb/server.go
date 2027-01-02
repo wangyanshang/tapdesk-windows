@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/zlib"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -392,23 +393,38 @@ type connSession struct {
 	server    *Server
 	conn      net.Conn
 	r         *bufio.Reader
-	wMu       sync.Mutex
+	writeMu   sync.Mutex
 	inPreAuth bool
 
+	stateMu            sync.RWMutex
 	pf                 PixelFormat
 	supportsZlib       bool
 	supportsCopyRect   bool
 	supportsDesktop    bool
 	supportsExtDesktop bool
+	fbWidth            int
+	fbHeight           int
+	fbOriginX          int
+	fbOriginY          int
+	fbCapWidth         int
+	fbCapHeight        int
 
-	zlibBuf bytes.Buffer
-	zlibW   *zlib.Writer
+	fbuMu          sync.Mutex
+	fbuPending     bool
+	fbuIncremental bool
+	fbuNotify      chan struct{}
 
+	ctx      context.Context
+	cancel   context.CancelFunc
+	writerWG sync.WaitGroup
+
+	// Owned exclusively by frameWriterLoop (single goroutine).
+	zlibBuf   bytes.Buffer
+	zlibW     *zlib.Writer
 	lastFrame *capture.Frame
-	fbWidth   int
-	fbHeight  int
 	pacer     *capture.AdaptivePacer
-	injector  *input.Injector
+
+	injector *input.Injector
 }
 
 func (s *Server) serveConn(conn net.Conn, rlKey string) {
@@ -447,8 +463,8 @@ func (s *Server) serveConn(conn net.Conn, rlKey string) {
 }
 
 func (sess *connSession) writeAll(b []byte) error {
-	sess.wMu.Lock()
-	defer sess.wMu.Unlock()
+	sess.writeMu.Lock()
+	defer sess.writeMu.Unlock()
 	if !sess.inPreAuth {
 		_ = sess.conn.SetWriteDeadline(time.Now().Add(20 * time.Second))
 	}
@@ -516,10 +532,10 @@ func (sess *connSession) handshake(rlKey string, releasePreAuth func()) error {
 	// VNC Auth succeeded: reset failure bucket, release pre-auth concurrency slot, clear pre-auth deadline.
 	sess.server.rateLimiter.RecordAuthSuccess(rlKey)
 	releasePreAuth()
-	sess.wMu.Lock()
+	sess.writeMu.Lock()
 	sess.inPreAuth = false
 	_ = sess.conn.SetDeadline(time.Time{})
-	sess.wMu.Unlock()
+	sess.writeMu.Unlock()
 	sess.server.logf("rfb: authenticated peer=%s key=%s", displayPeerIP(sess.conn.RemoteAddr()), rlKey)
 
 	// SecurityResult = OK (0)
@@ -538,7 +554,10 @@ func (sess *connSession) handshake(rlKey string, releasePreAuth func()) error {
 	if w <= 0 || h <= 0 {
 		w, h = 1280, 720
 	}
+	sess.stateMu.Lock()
 	sess.fbWidth, sess.fbHeight = w, h
+	sess.fbCapWidth, sess.fbCapHeight = w, h
+	sess.stateMu.Unlock()
 	name := sess.server.cfg.DesktopName
 	pfBytes := PixelFormatBGRA32.Marshal()
 	initMsg := make([]byte, 24+len(name))
@@ -550,7 +569,76 @@ func (sess *connSession) handshake(rlKey string, releasePreAuth func()) error {
 	return sess.writeAll(initMsg)
 }
 
+func (sess *connSession) enqueueFBURequest(incremental bool) {
+	sess.fbuMu.Lock()
+	if !sess.fbuPending {
+		sess.fbuPending = true
+		sess.fbuIncremental = incremental
+	} else if !incremental {
+		// Preserve non-incremental full-frame requests if one arrives while pending.
+		sess.fbuIncremental = false
+	}
+	notify := sess.fbuNotify
+	sess.fbuMu.Unlock()
+
+	if notify != nil {
+		select {
+		case notify <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (sess *connSession) dequeueFBURequest() (incremental bool, ok bool) {
+	sess.fbuMu.Lock()
+	defer sess.fbuMu.Unlock()
+	if !sess.fbuPending {
+		return false, false
+	}
+	inc := sess.fbuIncremental
+	sess.fbuPending = false
+	sess.fbuIncremental = true
+	return inc, true
+}
+
+func (sess *connSession) frameWriterLoop() {
+	defer sess.writerWG.Done()
+	for {
+		select {
+		case <-sess.ctx.Done():
+			return
+		case <-sess.fbuNotify:
+		}
+		for {
+			if sess.ctx.Err() != nil {
+				return
+			}
+			inc, ok := sess.dequeueFBURequest()
+			if !ok {
+				break
+			}
+			if err := sess.handleFramebufferUpdateRequest(inc); err != nil {
+				if sess.ctx.Err() == nil {
+					sess.cancel()
+					_ = sess.conn.Close()
+				}
+				return
+			}
+		}
+	}
+}
+
 func (sess *connSession) loop() {
+	sess.ctx, sess.cancel = context.WithCancel(context.Background())
+	sess.fbuNotify = make(chan struct{}, 1)
+	sess.writerWG.Add(1)
+	go sess.frameWriterLoop()
+	defer func() {
+		sess.cancel()
+		_ = sess.conn.Close()
+		sess.writerWG.Wait()
+	}()
+
 	for {
 		_ = sess.conn.SetReadDeadline(time.Now().Add(sess.server.cfg.ReadTimeout))
 		msgType, err := sess.r.ReadByte()
@@ -569,7 +657,9 @@ func (sess *connSession) loop() {
 			if err != nil {
 				return
 			}
+			sess.stateMu.Lock()
 			sess.pf = pf
+			sess.stateMu.Unlock()
 
 		case ClientMsgSetEncodings:
 			var hdr [3]byte // 1 padding + 2 count
@@ -584,23 +674,26 @@ func (sess *connSession) loop() {
 			if _, err := io.ReadFull(sess.r, raw); err != nil {
 				return
 			}
-			sess.supportsZlib = false
-			sess.supportsCopyRect = false
-			sess.supportsDesktop = false
-			sess.supportsExtDesktop = false
+			var z, cr, ds, eds bool
 			for i := 0; i < count; i++ {
 				enc := int32(binary.BigEndian.Uint32(raw[i*4 : i*4+4]))
 				switch enc {
 				case EncodingZlib:
-					sess.supportsZlib = true
+					z = true
 				case EncodingCopyRect:
-					sess.supportsCopyRect = true
+					cr = true
 				case EncodingDesktopSize:
-					sess.supportsDesktop = true
+					ds = true
 				case EncodingExtendedDesktopSize:
-					sess.supportsExtDesktop = true
+					eds = true
 				}
 			}
+			sess.stateMu.Lock()
+			sess.supportsZlib = z
+			sess.supportsCopyRect = cr
+			sess.supportsDesktop = ds
+			sess.supportsExtDesktop = eds
+			sess.stateMu.Unlock()
 
 		case ClientMsgFramebufferUpdateRequest:
 			var req [9]byte // incremental(1), x(2), y(2), w(2), h(2)
@@ -608,9 +701,7 @@ func (sess *connSession) loop() {
 				return
 			}
 			incremental := req[0] != 0
-			if err := sess.handleFramebufferUpdateRequest(incremental); err != nil {
-				return
-			}
+			sess.enqueueFBURequest(incremental)
 
 		case ClientMsgKeyEvent:
 			var ev [7]byte // down(1), pad(2), keysym(4)
@@ -629,7 +720,12 @@ func (sess *connSession) loop() {
 			mask := ev[0]
 			x := binary.BigEndian.Uint16(ev[1:3])
 			y := binary.BigEndian.Uint16(ev[3:5])
-			sess.injector.PointerEvent(mask, x, y, sess.fbWidth, sess.fbHeight)
+			sess.stateMu.RLock()
+			fbW, fbH := sess.fbWidth, sess.fbHeight
+			ox, oy := sess.fbOriginX, sess.fbOriginY
+			capW, capH := sess.fbCapWidth, sess.fbCapHeight
+			sess.stateMu.RUnlock()
+			sess.injector.PointerEventInRect(mask, x, y, fbW, fbH, ox, oy, capW, capH)
 
 		case ClientMsgClientCutText:
 			var hdr [7]byte // pad(3), len(4)
@@ -655,21 +751,52 @@ func (sess *connSession) loop() {
 }
 
 func (sess *connSession) handleFramebufferUpdateRequest(incremental bool) error {
+	sess.stateMu.RLock()
+	pf := sess.pf
+	supportsZlib := sess.supportsZlib
+	supportsCopyRect := sess.supportsCopyRect
+	supportsDesktop := sess.supportsDesktop
+	supportsExtDesktop := sess.supportsExtDesktop
+	curW := sess.fbWidth
+	curH := sess.fbHeight
+	sess.stateMu.RUnlock()
+
 	frame, err := sess.server.cfg.Capturer.Capture()
 	if err != nil || frame == nil {
 		return err
+	}
+	if sess.ctx != nil && sess.ctx.Err() != nil {
+		return sess.ctx.Err()
+	}
+
+	updateFrameGeom := func(f *capture.Frame) {
+		capW := f.DesktopW
+		if capW <= 0 {
+			capW = f.Width
+		}
+		capH := f.DesktopH
+		if capH <= 0 {
+			capH = f.Height
+		}
+		sess.stateMu.Lock()
+		sess.fbWidth = f.Width
+		sess.fbHeight = f.Height
+		sess.fbOriginX = f.OriginX
+		sess.fbOriginY = f.OriginY
+		sess.fbCapWidth = capW
+		sess.fbCapHeight = capH
+		sess.stateMu.Unlock()
 	}
 
 	var out bytes.Buffer
 	var rectCount uint16
 
 	// Handle resolution changes via ExtendedDesktopSize (-308) or DesktopSize (-223)
-	resized := frame.Width != sess.fbWidth || frame.Height != sess.fbHeight
+	resized := frame.Width != curW || frame.Height != curH
+	updateFrameGeom(frame)
 	if resized {
-		sess.fbWidth = frame.Width
-		sess.fbHeight = frame.Height
 		sess.lastFrame = nil
-		if sess.supportsExtDesktop {
+		if supportsExtDesktop {
 			var rh [12]byte
 			// x=0 (server initiated), y=0 (no error)
 			binary.BigEndian.PutUint16(rh[4:6], uint16(frame.Width))
@@ -679,15 +806,15 @@ func (sess *connSession) handleFramebufferUpdateRequest(incremental bool) error 
 			out.Write(rh[:])
 			// 1 screen record (4B header + 16B screen)
 			var scr [20]byte
-			scr[0] = 1 // number-of-screens
-			binary.BigEndian.PutUint32(scr[4:8], 1) // screen id
+			scr[0] = 1                               // number-of-screens
+			binary.BigEndian.PutUint32(scr[4:8], 1)  // screen id
 			binary.BigEndian.PutUint16(scr[8:10], 0)
 			binary.BigEndian.PutUint16(scr[10:12], 0)
 			binary.BigEndian.PutUint16(scr[12:14], uint16(frame.Width))
 			binary.BigEndian.PutUint16(scr[14:16], uint16(frame.Height))
 			out.Write(scr[:])
 			rectCount++
-		} else if sess.supportsDesktop {
+		} else if supportsDesktop {
 			var rh [12]byte
 			binary.BigEndian.PutUint16(rh[4:6], uint16(frame.Width))
 			binary.BigEndian.PutUint16(rh[6:8], uint16(frame.Height))
@@ -703,7 +830,7 @@ func (sess *connSession) handleFramebufferUpdateRequest(incremental bool) error 
 	if !incremental || sess.lastFrame == nil {
 		dirty = []capture.Rect{{X: 0, Y: 0, W: frame.Width, H: frame.Height}}
 	} else {
-		if sess.supportsCopyRect {
+		if supportsCopyRect {
 			if op, remainder := detectVerticalScrollCopyRect(sess.lastFrame, frame); op != nil {
 				copyOp = op
 				dirty = remainder
@@ -713,11 +840,27 @@ func (sess *connSession) handleFramebufferUpdateRequest(incremental bool) error 
 			dirty = capture.DiffFrames(sess.lastFrame, frame, 64)
 		}
 		if len(dirty) == 0 && copyOp == nil && !resized {
-			// Pace idle polls gently without spamming empty updates
-			time.Sleep(sess.pacer.FrameInterval())
+			// Pace idle polls gently without spamming empty updates; cancel cleanly on disconnect.
+			timer := time.NewTimer(sess.pacer.FrameInterval())
+			if sess.ctx != nil {
+				select {
+				case <-sess.ctx.Done():
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					return sess.ctx.Err()
+				case <-timer.C:
+				}
+			} else {
+				<-timer.C
+			}
 			frame2, err2 := sess.server.cfg.Capturer.Capture()
 			if err2 == nil && frame2 != nil && frame2.Width == frame.Width && frame2.Height == frame.Height {
 				frame = frame2
+				updateFrameGeom(frame)
 				dirty = capture.DiffFrames(sess.lastFrame, frame, 64)
 			}
 		}
@@ -737,8 +880,8 @@ func (sess *connSession) handleFramebufferUpdateRequest(incremental bool) error 
 	}
 
 	for _, r := range dirty {
-		rawPixels := sess.convertPixels(frame.ExtractRect(r))
-		if sess.supportsZlib {
+		rawPixels := sess.convertPixels(frame.ExtractRect(r), pf)
+		if supportsZlib {
 			sess.zlibBuf.Reset()
 			if _, err := sess.zlibW.Write(rawPixels); err != nil {
 				return err
@@ -780,14 +923,17 @@ func (sess *connSession) handleFramebufferUpdateRequest(incremental bool) error 
 
 	sess.lastFrame = frame.Clone()
 	sess.pacer.RecordSentBytes(len(packet))
+	if sess.ctx != nil && sess.ctx.Err() != nil {
+		return sess.ctx.Err()
+	}
 	return sess.writeAll(packet)
 }
 
-func (sess *connSession) convertPixels(bgra []byte) []byte {
-	if sess.pf.isNativeBGRA32() {
+func (sess *connSession) convertPixels(bgra []byte, pf PixelFormat) []byte {
+	if pf.isNativeBGRA32() {
 		return bgra
 	}
-	bpp := int(sess.pf.BitsPerPixel) / 8
+	bpp := int(pf.BitsPerPixel) / 8
 	if bpp <= 0 {
 		bpp = 4
 	}
@@ -797,20 +943,20 @@ func (sess *connSession) convertPixels(bgra []byte) []byte {
 		b := uint32(bgra[i*4+0])
 		g := uint32(bgra[i*4+1])
 		r := uint32(bgra[i*4+2])
-		rVal := (r * uint32(sess.pf.RedMax)) / 255
-		gVal := (g * uint32(sess.pf.GreenMax)) / 255
-		bVal := (b * uint32(sess.pf.BlueMax)) / 255
-		val := (rVal << sess.pf.RedShift) | (gVal << sess.pf.GreenShift) | (bVal << sess.pf.BlueShift)
+		rVal := (r * uint32(pf.RedMax)) / 255
+		gVal := (g * uint32(pf.GreenMax)) / 255
+		bVal := (b * uint32(pf.BlueMax)) / 255
+		val := (rVal << pf.RedShift) | (gVal << pf.GreenShift) | (bVal << pf.BlueShift)
 		off := i * bpp
 		switch bpp {
 		case 4:
-			if sess.pf.BigEndianFlag != 0 {
+			if pf.BigEndianFlag != 0 {
 				binary.BigEndian.PutUint32(out[off:off+4], val)
 			} else {
 				binary.LittleEndian.PutUint32(out[off:off+4], val)
 			}
 		case 2:
-			if sess.pf.BigEndianFlag != 0 {
+			if pf.BigEndianFlag != 0 {
 				binary.BigEndian.PutUint16(out[off:off+2], uint16(val))
 			} else {
 				binary.LittleEndian.PutUint16(out[off:off+2], uint16(val))

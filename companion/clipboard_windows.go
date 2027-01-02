@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -43,8 +44,13 @@ const (
 )
 
 type Win32ClipboardBackend struct {
-	mu      sync.Mutex
-	pngFmt  uintptr
+	mu        sync.Mutex
+	ownerHWND atomic.Uintptr
+	pngFmt    uintptr
+}
+
+func (b *Win32ClipboardBackend) SetOwnerHWND(hwnd uintptr) {
+	b.ownerHWND.Store(hwnd)
 }
 
 func NewPlatformClipboardBackend() ClipboardBackend {
@@ -59,8 +65,14 @@ func (b *Win32ClipboardBackend) SequenceNumber() int {
 }
 
 func (b *Win32ClipboardBackend) openWithRetry() bool {
+	owner := b.ownerHWND.Load()
 	for i := 0; i < 6; i++ {
-		r, _, _ := procOpenClipboard.Call(0)
+		hwnd := owner
+		if i >= 3 {
+			// Fall back to NULL owner if the UI window handle is transiently invalid/closing.
+			hwnd = 0
+		}
+		r, _, _ := procOpenClipboard.Call(hwnd)
 		if r != 0 {
 			return true
 		}

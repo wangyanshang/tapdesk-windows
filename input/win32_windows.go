@@ -1,9 +1,11 @@
-//go:build windows
+//go:build windows && (amd64 || arm64)
 
 package input
 
 import (
+	"errors"
 	"syscall"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 )
@@ -71,22 +73,62 @@ type inputKeybdUnion struct {
 	ki  keybdInput
 }
 
-// Win32Backend dispatches remote input via user32.dll SendInput.
-type Win32Backend struct{}
+// Compile-time assertions guaranteeing exact 64-bit WinUser.h INPUT size (40 bytes).
+var (
+	_ [40]byte = [unsafe.Sizeof(inputMouseUnion{})]byte{}
+	_ [40]byte = [unsafe.Sizeof(inputKeybdUnion{})]byte{}
+)
+
+// Win32Backend dispatches remote input via user32.dll SendInput and tracks blocked events (UIPI).
+type Win32Backend struct {
+	telemetry SendInputTelemetry
+}
 
 // NewPlatformBackend returns the Win32 SendInput backend on Windows.
 func NewPlatformBackend() Backend {
 	return &Win32Backend{}
 }
 
+// RecentInputBlocked reports whether SendInput returned 0 events sent within window.
+func (b *Win32Backend) RecentInputBlocked(window time.Duration) bool {
+	return b.telemetry.RecentBlocked(window)
+}
+
+// LastInputBlock returns the timestamp and Win32 error code of the last blocked SendInput call.
+func (b *Win32Backend) LastInputBlock() (time.Time, uint32) {
+	return b.telemetry.LastBlock()
+}
+
+func (b *Win32Backend) sendInputChecked(op string, pInputs, cbSize uintptr) {
+	nSent, _, lastErr := procSendInput.Call(1, pInputs, cbSize)
+	if nSent == 0 {
+		var code uint32
+		var errno syscall.Errno
+		if errors.As(lastErr, &errno) {
+			code = uint32(errno)
+		}
+		b.telemetry.RecordFailure(op, code)
+	}
+}
+
 func (b *Win32Backend) MoveMouseAbsolute(x, y, fbW, fbH int) {
+	b.MoveMouseAbsoluteRect(x, y, fbW, fbH, 0, 0, fbW, fbH)
+}
+
+func (b *Win32Backend) MoveMouseAbsoluteRect(x, y, fbW, fbH, originX, originY, capW, capH int) {
 	if fbW <= 0 {
 		fbW = 1
 	}
 	if fbH <= 0 {
 		fbH = 1
 	}
-	// Map primary display pixel coordinates (x, y) into virtual desktop normalized [0..65535].
+	if capW <= 0 {
+		capW = fbW
+	}
+	if capH <= 0 {
+		capH = fbH
+	}
+	// Map captured monitor coordinates into virtual desktop normalized [0..65535] with pixel-center math.
 	vxRaw, _, _ := procGetSystemMetrics.Call(smXVirtualScreen)
 	vyRaw, _, _ := procGetSystemMetrics.Call(smYVirtualScreen)
 	vwRaw, _, _ := procGetSystemMetrics.Call(smCXVirtualScreen)
@@ -97,26 +139,13 @@ func (b *Win32Backend) MoveMouseAbsolute(x, y, fbW, fbH int) {
 	vw := int(int32(vwRaw))
 	vh := int(int32(vhRaw))
 	if vw <= 1 {
-		vw = fbW
+		vw = capW
 	}
 	if vh <= 1 {
-		vh = fbH
+		vh = capH
 	}
 
-	absX := int32(((x - vx) * 65535) / maxInt(1, vw-1))
-	absY := int32(((y - vy) * 65535) / maxInt(1, vh-1))
-	if absX < 0 {
-		absX = 0
-	}
-	if absX > 65535 {
-		absX = 65535
-	}
-	if absY < 0 {
-		absY = 0
-	}
-	if absY > 65535 {
-		absY = 65535
-	}
+	absX, absY := ComputeVirtualDesktopAbsoluteRect(x, y, fbW, fbH, originX, originY, capW, capH, vx, vy, vw, vh)
 
 	inp := inputMouseUnion{
 		typ: inputMouse,
@@ -126,7 +155,7 @@ func (b *Win32Backend) MoveMouseAbsolute(x, y, fbW, fbH int) {
 			dwFlags: mouseeventfMove | mouseeventfAbsolute | mouseeventfVirtualDesk,
 		},
 	}
-	procSendInput.Call(1, uintptr(unsafe.Pointer(&inp)), unsafe.Sizeof(inp))
+	b.sendInputChecked("mouse_move", uintptr(unsafe.Pointer(&inp)), unsafe.Sizeof(inp))
 }
 
 func (b *Win32Backend) MouseButton(button uint8, down bool) {
@@ -157,7 +186,7 @@ func (b *Win32Backend) MouseButton(button uint8, down bool) {
 		typ: inputMouse,
 		mi:  mouseInput{dwFlags: flags},
 	}
-	procSendInput.Call(1, uintptr(unsafe.Pointer(&inp)), unsafe.Sizeof(inp))
+	b.sendInputChecked("mouse_button", uintptr(unsafe.Pointer(&inp)), unsafe.Sizeof(inp))
 }
 
 func (b *Win32Backend) MouseWheel(vertical bool, delta int32) {
@@ -172,7 +201,7 @@ func (b *Win32Backend) MouseWheel(vertical bool, delta int32) {
 			dwFlags:   flags,
 		},
 	}
-	procSendInput.Call(1, uintptr(unsafe.Pointer(&inp)), unsafe.Sizeof(inp))
+	b.sendInputChecked("mouse_wheel", uintptr(unsafe.Pointer(&inp)), unsafe.Sizeof(inp))
 }
 
 func (b *Win32Backend) KeyVK(vk, scan uint16, extended, down bool) {
@@ -191,7 +220,7 @@ func (b *Win32Backend) KeyVK(vk, scan uint16, extended, down bool) {
 			dwFlags: flags,
 		},
 	}
-	procSendInput.Call(1, uintptr(unsafe.Pointer(&inp)), unsafe.Sizeof(inp))
+	b.sendInputChecked("key_vk", uintptr(unsafe.Pointer(&inp)), unsafe.Sizeof(inp))
 }
 
 func (b *Win32Backend) KeyUnicode(r rune, down bool) {
@@ -209,13 +238,6 @@ func (b *Win32Backend) KeyUnicode(r rune, down bool) {
 				dwFlags: flags,
 			},
 		}
-		procSendInput.Call(1, uintptr(unsafe.Pointer(&inp)), unsafe.Sizeof(inp))
+		b.sendInputChecked("key_unicode", uintptr(unsafe.Pointer(&inp)), unsafe.Sizeof(inp))
 	}
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }

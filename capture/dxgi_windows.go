@@ -20,6 +20,11 @@ var (
 	procGetSystemMetricsCap           = modUser32Cap.NewProc("GetSystemMetrics")
 	procGetDC                         = modUser32Cap.NewProc("GetDC")
 	procReleaseDC                     = modUser32Cap.NewProc("ReleaseDC")
+	procGetCursorInfo                 = modUser32Cap.NewProc("GetCursorInfo")
+	procGetIconInfo                   = modUser32Cap.NewProc("GetIconInfo")
+	procDrawIconEx                    = modUser32Cap.NewProc("DrawIconEx")
+	procMonitorFromPoint              = modUser32Cap.NewProc("MonitorFromPoint")
+	procGetMonitorInfoWCap            = modUser32Cap.NewProc("GetMonitorInfoW")
 
 	procCreateCompatibleDC     = modGdi32Cap.NewProc("CreateCompatibleDC")
 	procDeleteDC               = modGdi32Cap.NewProc("DeleteDC")
@@ -46,8 +51,12 @@ const (
 	d3d11MapRead          = 1
 	dxgiFormatB8G8R8A8    = 87
 
-	dxgiErrorWaitTimeout  = 0x887A0027
-	dxgiErrorAccessLost   = 0x887A0026
+	dxgiErrorWaitTimeout = 0x887A0027
+	dxgiErrorAccessLost  = 0x887A0026
+
+	cursorShowing           = 0x00000001
+	diNormal                = 0x0003
+	monitorDefaultToPrimary = 1
 )
 
 type guid struct {
@@ -95,6 +104,61 @@ type dxgiOutduplFrameInfo struct {
 	TotalMetadataBufferSize   uint32
 	PointerShapeBufferSize    uint32
 }
+
+type dxgiOutputDesc struct {
+	DeviceName        [32]uint16
+	DesktopLeft       int32
+	DesktopTop        int32
+	DesktopRight      int32
+	DesktopBottom     int32
+	AttachedToDesktop int32
+	Rotation          uint32
+	Monitor           uintptr
+}
+
+type dxgiOutduplPointerShapeInfo struct {
+	Type     uint32
+	Width    uint32
+	Height   uint32
+	Pitch    uint32
+	HotSpotX int32
+	HotSpotY int32
+}
+
+type win32CursorInfo struct {
+	cbSize  uint32
+	flags   uint32
+	hCursor uintptr
+	ptX     int32
+	ptY     int32
+}
+
+type win32IconInfo struct {
+	fIcon    int32
+	xHotspot uint32
+	yHotspot uint32
+	hbmMask  uintptr
+	hbmColor uintptr
+}
+
+type win32Rect struct {
+	Left, Top, Right, Bottom int32
+}
+
+type win32MonitorInfo struct {
+	cbSize    uint32
+	rcMonitor win32Rect
+	rcWork    win32Rect
+	dwFlags   uint32
+}
+
+// Compile-time struct size assertions matching DXGI / WinUser.h layouts.
+var (
+	_ [24]byte                                                                  = [unsafe.Sizeof(dxgiOutduplPointerShapeInfo{})]byte{}
+	_ [88 + unsafe.Sizeof(uintptr(0))]byte                                      = [unsafe.Sizeof(dxgiOutputDesc{})]byte{}
+	_ [16 + unsafe.Sizeof(uintptr(0))]byte                                      = [unsafe.Sizeof(win32CursorInfo{})]byte{}
+	_ [12 + (unsafe.Sizeof(uintptr(0)) - 4) + 2*unsafe.Sizeof(uintptr(0))]byte = [unsafe.Sizeof(win32IconInfo{})]byte{}
+)
 
 type bitmapInfoHeader struct {
 	BiSize          uint32
@@ -258,7 +322,19 @@ type dxgiDuplicator struct {
 	staging uintptr
 	width   uint32
 	height  uint32
-	buf     []byte
+
+	originX   int
+	originY   int
+	deskWidth int
+	deskHeight int
+
+	basePixels      []byte
+	hasBasePixels   bool
+	pointerShape    PointerShape
+	hasPointerShape bool
+	pointerPosX     int
+	pointerPosY     int
+	pointerVisible  bool
 }
 
 func newDXGIDuplicator() (*dxgiDuplicator, error) {
@@ -310,6 +386,20 @@ func newDXGIDuplicator() (*dxgiDuplicator, error) {
 	}
 	defer comRelease(output)
 
+	var outDesc dxgiOutputDesc
+	var originX, originY, deskW, deskH int
+	hrDesc, _, _ := syscall.SyscallN(comVTable(output, 7), output, uintptr(unsafe.Pointer(&outDesc))) // IDXGIOutput::GetDesc
+	if int32(hrDesc) >= 0 {
+		originX = int(outDesc.DesktopLeft)
+		originY = int(outDesc.DesktopTop)
+		if dw := int(outDesc.DesktopRight - outDesc.DesktopLeft); dw > 0 {
+			deskW = dw
+		}
+		if dh := int(outDesc.DesktopBottom - outDesc.DesktopTop); dh > 0 {
+			deskH = dh
+		}
+	}
+
 	output1, err := comQueryInterface(output, &iidIDXGIOutput1)
 	if err != nil {
 		comRelease(ctx)
@@ -327,9 +417,13 @@ func newDXGIDuplicator() (*dxgiDuplicator, error) {
 	}
 
 	return &dxgiDuplicator{
-		device: device,
-		ctx:    ctx,
-		dupl:   dupl,
+		device:     device,
+		ctx:        ctx,
+		dupl:       dupl,
+		originX:    originX,
+		originY:    originY,
+		deskWidth:  deskW,
+		deskHeight: deskH,
 	}, nil
 }
 
@@ -359,7 +453,8 @@ func (d *dxgiDuplicator) ensureStaging(w, h uint32) error {
 	d.staging = tex
 	d.width = w
 	d.height = h
-	d.buf = make([]byte, int(w)*int(h)*4)
+	d.basePixels = make([]byte, int(w)*int(h)*4)
+	d.hasBasePixels = false
 	return nil
 }
 
@@ -382,45 +477,109 @@ func (d *dxgiDuplicator) captureFrame(timeoutMs uint32) (*Frame, bool, error) {
 	defer syscall.SyscallN(comVTable(d.dupl, 14), d.dupl) // ReleaseFrame
 	defer comRelease(desktopRes)
 
-	tex, err := comQueryInterface(desktopRes, &iidID3D11Texture2D)
-	if err != nil {
-		return nil, false, err
+	if frameInfo.LastMouseUpdateTime != 0 {
+		d.pointerPosX = int(frameInfo.PointerPositionX)
+		d.pointerPosY = int(frameInfo.PointerPositionY)
+		d.pointerVisible = frameInfo.PointerVisible != 0
 	}
-	defer comRelease(tex)
-
-	var desc d3d11Texture2DDesc
-	syscall.SyscallN(comVTable(tex, 10), tex, uintptr(unsafe.Pointer(&desc)))
-	if desc.Width == 0 || desc.Height == 0 {
-		return nil, false, errors.New("dxgi: empty desktop texture")
+	if frameInfo.PointerShapeBufferSize > 0 {
+		shapeBuf := make([]byte, frameInfo.PointerShapeBufferSize)
+		var reqSize uint32
+		var shapeInfo dxgiOutduplPointerShapeInfo
+		hrShape, _, _ := syscall.SyscallN(
+			comVTable(d.dupl, 11), // IDXGIOutputDuplication::GetFramePointerShape
+			d.dupl,
+			uintptr(len(shapeBuf)),
+			uintptr(unsafe.Pointer(&shapeBuf[0])),
+			uintptr(unsafe.Pointer(&reqSize)),
+			uintptr(unsafe.Pointer(&shapeInfo)),
+		)
+		if int32(hrShape) >= 0 && reqSize <= uint32(len(shapeBuf)) && shapeInfo.Width > 0 && shapeInfo.Height > 0 {
+			d.pointerShape = PointerShape{
+				Type:     shapeInfo.Type,
+				Width:    int(shapeInfo.Width),
+				Height:   int(shapeInfo.Height),
+				Pitch:    int(shapeInfo.Pitch),
+				HotSpotX: int(shapeInfo.HotSpotX),
+				HotSpotY: int(shapeInfo.HotSpotY),
+				Data:     shapeBuf[:reqSize],
+			}
+			d.hasPointerShape = true
+		}
 	}
-	if err := d.ensureStaging(desc.Width, desc.Height); err != nil {
-		return nil, false, err
+
+	if frameInfo.LastPresentTime != 0 || !d.hasBasePixels {
+		tex, err := comQueryInterface(desktopRes, &iidID3D11Texture2D)
+		if err != nil {
+			return nil, false, err
+		}
+		defer comRelease(tex)
+
+		var desc d3d11Texture2DDesc
+		syscall.SyscallN(comVTable(tex, 10), tex, uintptr(unsafe.Pointer(&desc)))
+		if desc.Width == 0 || desc.Height == 0 {
+			return nil, false, errors.New("dxgi: empty desktop texture")
+		}
+		if err := d.ensureStaging(desc.Width, desc.Height); err != nil {
+			return nil, false, err
+		}
+
+		// CopyResource(staging, tex)
+		syscall.SyscallN(comVTable(d.ctx, 47), d.ctx, d.staging, tex)
+
+		var mapped d3d11MappedSubresource
+		hr, _, _ = syscall.SyscallN(comVTable(d.ctx, 14), d.ctx, d.staging, 0, d3d11MapRead, 0, uintptr(unsafe.Pointer(&mapped)))
+		if int32(hr) < 0 || mapped.PData == 0 {
+			return nil, false, fmt.Errorf("ID3D11DeviceContext::Map failed: 0x%08X", uint32(hr))
+		}
+		defer syscall.SyscallN(comVTable(d.ctx, 15), d.ctx, d.staging, 0)
+
+		w := int(desc.Width)
+		h := int(desc.Height)
+		rowBytes := w * 4
+		srcPitch := int(mapped.RowPitch)
+		if srcPitch < rowBytes {
+			return nil, false, fmt.Errorf("dxgi: invalid row pitch %d < %d", srcPitch, rowBytes)
+		}
+		srcAll := unsafe.Slice((*byte)(uintptrToPtr(mapped.PData)), h*srcPitch)
+		if len(d.basePixels) != h*rowBytes {
+			d.basePixels = make([]byte, h*rowBytes)
+		}
+		for y := 0; y < h; y++ {
+			copy(d.basePixels[y*rowBytes:(y+1)*rowBytes], srcAll[y*srcPitch:y*srcPitch+rowBytes])
+		}
+		d.hasBasePixels = true
 	}
 
-	// CopyResource(staging, tex)
-	syscall.SyscallN(comVTable(d.ctx, 47), d.ctx, d.staging, tex)
-
-	var mapped d3d11MappedSubresource
-	hr, _, _ = syscall.SyscallN(comVTable(d.ctx, 14), d.ctx, d.staging, 0, d3d11MapRead, 0, uintptr(unsafe.Pointer(&mapped)))
-	if int32(hr) < 0 || mapped.PData == 0 {
-		return nil, false, fmt.Errorf("ID3D11DeviceContext::Map failed: 0x%08X", uint32(hr))
-	}
-	defer syscall.SyscallN(comVTable(d.ctx, 15), d.ctx, d.staging, 0)
-
-	w := int(desc.Width)
-	h := int(desc.Height)
+	w := int(d.width)
+	h := int(d.height)
 	rowBytes := w * 4
-	srcPitch := int(mapped.RowPitch)
-	srcAll := unsafe.Slice((*byte)(uintptrToPtr(mapped.PData)), h*srcPitch)
+	if !d.hasBasePixels || w <= 0 || h <= 0 || len(d.basePixels) < h*rowBytes {
+		return nil, true, nil
+	}
+	// Composite cursor onto a fresh frame copy so DXGI staging texture and basePixels remain clean.
 	pixels := make([]byte, h*rowBytes)
-	for y := 0; y < h; y++ {
-		copy(pixels[y*rowBytes:(y+1)*rowBytes], srcAll[y*srcPitch:y*srcPitch+rowBytes])
+	copy(pixels, d.basePixels[:h*rowBytes])
+	if d.hasPointerShape && d.pointerVisible {
+		CompositePointerBGRA(pixels, w, h, rowBytes, d.pointerShape, d.pointerPosX, d.pointerPosY, true)
+	}
+	deskW := d.deskWidth
+	if deskW <= 0 {
+		deskW = w
+	}
+	deskH := d.deskHeight
+	if deskH <= 0 {
+		deskH = h
 	}
 	return &Frame{
-		Width:  w,
-		Height: h,
-		Stride: rowBytes,
-		Pixels: pixels,
+		Width:    w,
+		Height:   h,
+		Stride:   rowBytes,
+		Pixels:   pixels,
+		OriginX:  d.originX,
+		OriginY:  d.originY,
+		DesktopW: deskW,
+		DesktopH: deskH,
 	}, false, nil
 }
 
@@ -496,6 +655,56 @@ func (g *gdiCapturer) ensure(w, h int, screenDC uintptr) error {
 	return nil
 }
 
+func (g *gdiCapturer) primaryMonitorRect(fallbackW, fallbackH int) (originX, originY, deskW, deskH int) {
+	deskW, deskH = fallbackW, fallbackH
+	if procMonitorFromPoint.Find() == nil && procGetMonitorInfoWCap.Find() == nil {
+		hMon, _, _ := procMonitorFromPoint.Call(0, monitorDefaultToPrimary)
+		if hMon != 0 {
+			var mi win32MonitorInfo
+			mi.cbSize = uint32(unsafe.Sizeof(mi))
+			if r, _, _ := procGetMonitorInfoWCap.Call(hMon, uintptr(unsafe.Pointer(&mi))); r != 0 {
+				originX = int(mi.rcMonitor.Left)
+				originY = int(mi.rcMonitor.Top)
+				if dw := int(mi.rcMonitor.Right - mi.rcMonitor.Left); dw > 0 {
+					deskW = dw
+				}
+				if dh := int(mi.rcMonitor.Bottom - mi.rcMonitor.Top); dh > 0 {
+					deskH = dh
+				}
+			}
+		}
+	}
+	return originX, originY, deskW, deskH
+}
+
+func (g *gdiCapturer) drawCursor(originX, originY int) {
+	if procGetCursorInfo.Find() != nil || procDrawIconEx.Find() != nil {
+		return
+	}
+	var ci win32CursorInfo
+	ci.cbSize = uint32(unsafe.Sizeof(ci))
+	r, _, _ := procGetCursorInfo.Call(uintptr(unsafe.Pointer(&ci)))
+	if r == 0 || (ci.flags&cursorShowing) == 0 || ci.hCursor == 0 {
+		return
+	}
+	drawX := int(ci.ptX) - originX
+	drawY := int(ci.ptY) - originY
+	if procGetIconInfo.Find() == nil {
+		var ii win32IconInfo
+		if ok, _, _ := procGetIconInfo.Call(ci.hCursor, uintptr(unsafe.Pointer(&ii))); ok != 0 {
+			drawX -= int(ii.xHotspot)
+			drawY -= int(ii.yHotspot)
+			if ii.hbmMask != 0 {
+				procDeleteObject.Call(ii.hbmMask)
+			}
+			if ii.hbmColor != 0 {
+				procDeleteObject.Call(ii.hbmColor)
+			}
+		}
+	}
+	procDrawIconEx.Call(g.memDC, uintptr(int32(drawX)), uintptr(int32(drawY)), ci.hCursor, 0, 0, 0, 0, diNormal)
+}
+
 func (g *gdiCapturer) capture() (*Frame, error) {
 	wRaw, _, _ := procGetSystemMetricsCap.Call(smCXScreen)
 	hRaw, _, _ := procGetSystemMetricsCap.Call(smCYScreen)
@@ -503,6 +712,7 @@ func (g *gdiCapturer) capture() (*Frame, error) {
 	if w <= 0 || h <= 0 {
 		return nil, errors.New("gdi: invalid screen dimensions")
 	}
+	originX, originY, deskW, deskH := g.primaryMonitorRect(w, h)
 	screenDC, _, err := procGetDC.Call(0)
 	if screenDC == 0 {
 		return nil, fmt.Errorf("GetDC failed: %v", err)
@@ -523,15 +733,20 @@ func (g *gdiCapturer) capture() (*Frame, error) {
 	if r == 0 {
 		return nil, fmt.Errorf("BitBlt failed: %v", err)
 	}
+	g.drawCursor(originX, originY)
 	total := w * h * 4
 	src := unsafe.Slice((*byte)(uintptrToPtr(g.bits)), total)
 	pixels := make([]byte, total)
 	copy(pixels, src)
 	return &Frame{
-		Width:  w,
-		Height: h,
-		Stride: w * 4,
-		Pixels: pixels,
+		Width:    w,
+		Height:   h,
+		Stride:   w * 4,
+		Pixels:   pixels,
+		OriginX:  originX,
+		OriginY:  originY,
+		DesktopW: deskW,
+		DesktopH: deskH,
 	}, nil
 }
 

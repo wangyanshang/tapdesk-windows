@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -30,6 +31,7 @@ var (
 	procShowWindow               = modUser32Apps.NewProc("ShowWindow")
 	procAttachThreadInput        = modUser32Apps.NewProc("AttachThreadInput")
 	procGetWindow                = modUser32Apps.NewProc("GetWindow")
+	procGetAncestor              = modUser32Apps.NewProc("GetAncestor")
 	procGetWindowRect            = modUser32Apps.NewProc("GetWindowRect")
 	procGetSystemMetricsApps     = modUser32Apps.NewProc("GetSystemMetrics")
 
@@ -45,6 +47,7 @@ const (
 	gwlExStyle              = ^uintptr(19) // -20
 	wsExToolWindow          = 0x00000080
 	gwOwner                 = 4
+	gaRootOwner             = 3
 	swRestore               = 9
 	processQueryLimitedInfo = 0x1000
 	dwmwaCloaked            = 14
@@ -127,37 +130,9 @@ func (w *Win32AppSwitcher) ActivateApp(bundleID string, pid int32) ([]RunningApp
 		return nil, errors.New("apps: target window not found")
 	}
 
-	fgHwnd, _, _ := procGetForegroundWindow.Call()
-	var fgPID uint32
-	fgThread, _, _ := procGetWindowThreadProcessId.Call(fgHwnd, uintptr(unsafe.Pointer(&fgPID)))
-	curThread, _, _ := procGetCurrentThreadId.Call()
-	var targetPID uint32
-	targetThread, _, _ := procGetWindowThreadProcessId.Call(target.hwnd, uintptr(unsafe.Pointer(&targetPID)))
-
-	attachedFG := false
-	if fgThread != 0 && fgThread != curThread {
-		r, _, _ := procAttachThreadInput.Call(curThread, fgThread, 1)
-		attachedFG = r != 0
+	if _, err := focusWin32Hwnd(target.hwnd); err != nil {
+		return nil, err
 	}
-	attachedTarget := false
-	if targetThread != 0 && targetThread != curThread && targetThread != fgThread {
-		r, _, _ := procAttachThreadInput.Call(curThread, targetThread, 1)
-		attachedTarget = r != 0
-	}
-
-	if iconic, _, _ := procIsIconic.Call(target.hwnd); iconic != 0 {
-		procShowWindow.Call(target.hwnd, swRestore)
-	}
-	procBringWindowToTop.Call(target.hwnd)
-	procSetForegroundWindow.Call(target.hwnd)
-
-	if attachedTarget {
-		procAttachThreadInput.Call(curThread, targetThread, 0)
-	}
-	if attachedFG {
-		procAttachThreadInput.Call(curThread, fgThread, 0)
-	}
-
 	return w.ListApps(), nil
 }
 
@@ -203,7 +178,9 @@ func (w *Win32AppSwitcher) FocusWindow(windowID uint32, bundleID string, pid int
 		return nil, "WINDOW_NOT_FOUND", errors.New("Target window not found or application has no visible window.")
 	}
 
-	focusWin32Hwnd(target.hwnd)
+	if errCode, err := focusWin32Hwnd(target.hwnd); err != nil {
+		return nil, errCode, err
+	}
 
 	var wr win32Rect
 	procGetWindowRect.Call(target.hwnd, uintptr(unsafe.Pointer(&wr)))
@@ -240,18 +217,43 @@ func (w *Win32AppSwitcher) FocusWindow(windowID uint32, bundleID string, pid int
 	}, "", nil
 }
 
-func focusWin32Hwnd(hwnd uintptr) {
+func isForegroundMatch(curFG, target uintptr) bool {
+	if curFG == 0 || target == 0 {
+		return false
+	}
+	if curFG == target {
+		return true
+	}
+	if procGetAncestor.Find() == nil {
+		curRoot, _, _ := procGetAncestor.Call(curFG, gaRootOwner)
+		if curRoot == target {
+			return true
+		}
+		targetRoot, _, _ := procGetAncestor.Call(target, gaRootOwner)
+		if curRoot != 0 && targetRoot != 0 && curRoot == targetRoot {
+			return true
+		}
+	}
+	return false
+}
+
+func focusWin32Hwnd(hwnd uintptr) (string, error) {
 	fgHwnd, _, _ := procGetForegroundWindow.Call()
 	var fgPID uint32
 	fgThread, _, _ := procGetWindowThreadProcessId.Call(fgHwnd, uintptr(unsafe.Pointer(&fgPID)))
+	fgElevatedBefore := isProcessElevatedByPID(fgPID)
 	curThread, _, _ := procGetCurrentThreadId.Call()
 	var targetPID uint32
 	targetThread, _, _ := procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&targetPID)))
 
 	attachedFG := false
+	var attachFGErr error
 	if fgThread != 0 && fgThread != curThread {
-		r, _, _ := procAttachThreadInput.Call(curThread, fgThread, 1)
+		r, _, err := procAttachThreadInput.Call(curThread, fgThread, 1)
 		attachedFG = r != 0
+		if !attachedFG {
+			attachFGErr = err
+		}
 	}
 	attachedTarget := false
 	if targetThread != 0 && targetThread != curThread && targetThread != fgThread {
@@ -263,13 +265,37 @@ func focusWin32Hwnd(hwnd uintptr) {
 		procShowWindow.Call(hwnd, swRestore)
 	}
 	procBringWindowToTop.Call(hwnd)
-	procSetForegroundWindow.Call(hwnd)
+	setFGRet, _, _ := procSetForegroundWindow.Call(hwnd)
 
 	if attachedTarget {
 		procAttachThreadInput.Call(curThread, targetThread, 0)
 	}
 	if attachedFG {
 		procAttachThreadInput.Call(curThread, fgThread, 0)
+	}
+
+	curFG, _, _ := procGetForegroundWindow.Call()
+	if isForegroundMatch(curFG, hwnd) {
+		return "", nil
+	}
+	if setFGRet != 0 {
+		for i := 0; i < 3; i++ {
+			time.Sleep(15 * time.Millisecond)
+			curFG, _, _ = procGetForegroundWindow.Call()
+			if isForegroundMatch(curFG, hwnd) {
+				return "", nil
+			}
+		}
+	}
+	if !IsCurrentProcessElevated() && (fgElevatedBefore || IsForegroundWindowElevated() || errors.Is(attachFGErr, errAccessDeniedUIPI)) {
+		return ErrCodeUIPIElevatedForeground, &CodedError{
+			Code:    ErrCodeUIPIElevatedForeground,
+			Message: "Cannot switch window while an elevated Administrator window holds foreground focus (Windows UIPI). Use Restart as Administrator in TapDesk Windows.",
+		}
+	}
+	return "FOCUS_FAILED", &CodedError{
+		Code:    "FOCUS_FAILED",
+		Message: "Windows did not switch foreground focus to target window.",
 	}
 }
 

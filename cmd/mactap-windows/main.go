@@ -28,10 +28,15 @@ import (
 func main() {
 	minimized := flag.Bool("minimized", false, "Start minimized in the Windows system tray")
 	headless := flag.Bool("headless", false, "Run without GUI (for automated smoke checks)")
+	waitPID := flag.Int("wait-pid", 0, "Wait up to 10s for parent process exit before binding ports")
 	flag.Parse()
 
 	diagLog := companion.SetupDefaultDiagnosticLog()
 	defer diagLog.Close()
+
+	if *waitPID > 0 {
+		waitForParentProcess(*waitPID, 10*time.Second)
+	}
 
 	capture.EnablePerMonitorDPIAwareness()
 
@@ -60,6 +65,9 @@ func main() {
 	fileSvc := companion.NewFileTransferService("")
 	appSvc := companion.NewPlatformAppSwitcher()
 	powerSvc := companion.NewPlatformPowerController()
+	if closer, ok := powerSvc.(interface{ Close() error }); ok {
+		defer closer.Close()
+	}
 	if state.PreventSleep {
 		_ = powerSvc.SetAwake(true)
 	}
@@ -194,6 +202,7 @@ func main() {
 		StatusProvider: func() companion.CompanionStatus {
 			ns := companion.InspectNetwork()
 			pct, plugged, chg := powerSvc.BatteryInfo()
+			uipi := companion.BuildUIPIStatus(input.RecentInputBlocked(inputBackend, input.DefaultBlockedInputRecentWindow))
 			return companion.CompanionStatus{
 				Platform:             pairing.PlatformWindows,
 				HostID:               state.HostID,
@@ -219,6 +228,9 @@ func main() {
 				CompanionVersion:     companion.CompanionVersion,
 				Version:              companion.CompanionVersion,
 				Capabilities:         companion.Capabilities(adeEngine != nil),
+				IsElevated:           uipi.IsElevated,
+				ForegroundElevated:   uipi.ForegroundElevated,
+				UIPIBlocked:          uipi.UIPIBlocked,
 			}
 		},
 	})
@@ -288,24 +300,30 @@ func main() {
 	_ = mdnsResp.Start()
 	defer mdnsResp.Stop()
 
-	// Background ticker for pairing code auto-rotation + relay slot sync
+	// Background ticker for pairing code auto-rotation + async relay slot sync
 	stopTick := make(chan struct{})
 	defer close(stopTick)
+	slotSyncCh := make(chan struct{}, 1)
 	go func() {
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
 		var lastSlots pairing.SlotHashes
+		syncSlots := func(force bool) {
+			slots := pairMgr.CurrentSlotHashes()
+			if force || slots != lastSlots {
+				lastSlots = slots
+				_ = relayClient.UpdateCodeSlots(slots)
+			}
+		}
 		for {
 			select {
 			case <-stopTick:
 				return
+			case <-slotSyncCh:
+				syncSlots(true)
 			case <-ticker.C:
 				pairMgr.Tick(false)
-				slots := pairMgr.CurrentSlotHashes()
-				if slots != lastSlots {
-					lastSlots = slots
-					_ = relayClient.UpdateCodeSlots(slots)
-				}
+				syncSlots(false)
 			}
 		}
 	}()
@@ -411,20 +429,34 @@ func main() {
 				AgentReady:           aReady,
 				DetectedCLICount:     aCount,
 				DetectedCLIs:         aCLIs,
+				IsElevated:           companion.IsCurrentProcessElevated(),
 			}
 		},
-		CopySixDigitCode: func() {
+		CopySixDigitCode: func() error {
 			snap := pairMgr.CurrentSnapshot()
-			if snap.Code != "" {
-				_ = clipBackend.WriteText(snap.Code)
+			if snap.Code == "" {
+				return nil
 			}
+			if err := clipBackend.WriteText(snap.Code); err != nil {
+				log.Printf("ui: copy 6-digit pairing code failed: %v", err)
+				return err
+			}
+			return nil
 		},
 		RefreshSixDigit: func() {
 			pairMgr.RefreshCode(true)
-			_ = relayClient.UpdateCodeSlots(pairMgr.CurrentSlotHashes())
+			// Keep relay slot network I/O strictly off the Win32 UI message-pump thread.
+			select {
+			case slotSyncCh <- struct{}{}:
+			default:
+			}
 		},
-		CopyLegacyPasscode: func() {
-			_ = clipBackend.WriteText(state.RFBSecret)
+		CopyLegacyPasscode: func() error {
+			if err := clipBackend.WriteText(state.RFBSecret); err != nil {
+				log.Printf("ui: copy legacy passcode failed: %v", err)
+				return err
+			}
+			return nil
 		},
 		SetRelayURL: func(rawURL string) error {
 			norm, err := storage.NormalizeRelayURL(rawURL)
@@ -457,6 +489,16 @@ func main() {
 				setStartAtLogin(next)
 				notifyUI()
 			}
+		},
+		RestartAsAdmin: func(ownerHWND uintptr) error {
+			if err := ui.RestartAsAdministrator(ownerHWND, os.Getpid()); err != nil {
+				log.Printf("ui: restart as administrator declined or failed: %v", err)
+				return err
+			}
+			return nil
+		},
+		OnWindowHandleChanged: func(hwnd uintptr) {
+			companion.SetClipboardOwnerHWND(clipBackend, hwnd)
 		},
 		Quit: func() {},
 	}, *minimized)

@@ -115,7 +115,7 @@ func TestCompanionStatusClipboardAppsAndMTF1Security(t *testing.T) {
 	defer prodSrv.Close()
 	prodAddr := fmt.Sprintf("127.0.0.1:%d", prodPort)
 
-	// 1a. Verify status JSON contains pinned "platform":"windows", "rfbPort", "version":"1.1.3", screenSharingEnabled:true
+	// 1a. Verify status JSON contains pinned "platform":"windows", "rfbPort", "version":"1.1.4", screenSharingEnabled:true
 	nowTS := time.Now().Unix()
 	stResp := sendControlReq(t, prodAddr, key, CompanionRequest{V: 2, ID: "req-status-1", TS: nowTS, Op: "status"})
 	if !stResp.OK || stResp.Status == nil {

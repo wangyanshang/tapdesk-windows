@@ -5,7 +5,7 @@ package ui
 // unit-tested on every platform (darwin, linux, windows).
 const (
 	DesignClientWidth  int32 = 480
-	DesignClientHeight int32 = 626
+	DesignClientHeight int32 = 632
 	BaseDPI            int32 = 96
 	MinEffectiveDPI    int32 = 72
 )
@@ -100,14 +100,15 @@ type CardLayout struct {
 	BtnResetRelay     LayoutRect
 	RelayStatusLine   LayoutRect
 
-	ScopeNote LayoutRect
+	BtnRestartAdmin LayoutRect
+	ScopeNote       LayoutRect
 }
 
 // DIPCardLayout returns the canonical 96-DPI (100%) design-space layout.
 // Every text, QR, and button rect is strictly disjoint with explicit vertical spacing:
 //   - HeaderTitle height = 40 DIP (>= 40)
 //   - QRPrompt height = 36 DIP (>= 36, rendered with DT_WORDBREAK)
-//   - LegacyLabel sits 12 DIP below QRBitmap bottom (409 - 397 = 12), height = 38 DIP (>= 36)
+//   - LegacyLabel sits 12 DIP below QRBitmap bottom (380 - 368 = 12), height = 36 DIP (>= 36)
 //   - BtnResetRelay width = 88 DIP (>= 86)
 func DIPCardLayout() CardLayout {
 	return CardLayout{
@@ -130,31 +131,32 @@ func DIPCardLayout() CardLayout {
 		},
 
 		HeaderTitle:     LayoutRect{Left: 20, Top: 8, Right: 460, Bottom: 48},
-		StatusLine:      LayoutRect{Left: 20, Top: 48, Right: 460, Bottom: 68},
-		AgentStatusLine: LayoutRect{Left: 20, Top: 68, Right: 460, Bottom: 87},
+		StatusLine:      LayoutRect{Left: 20, Top: 48, Right: 460, Bottom: 66},
+		AgentStatusLine: LayoutRect{Left: 20, Top: 66, Right: 460, Bottom: 83},
 
-		CodeCardBox:    LayoutRect{Left: 20, Top: 91, Right: 460, Bottom: 159},
-		CodeCardTitle:  LayoutRect{Left: 34, Top: 96, Right: 446, Bottom: 114},
-		CodeDigits:     LayoutRect{Left: 34, Top: 114, Right: 280, Bottom: 154},
-		CodeCountdown:  LayoutRect{Left: 286, Top: 120, Right: 446, Bottom: 148},
-		BtnCopyCode:    LayoutRect{Left: 20, Top: 165, Right: 235, Bottom: 195},
-		BtnRefreshCode: LayoutRect{Left: 245, Top: 165, Right: 460, Bottom: 195},
+		CodeCardBox:    LayoutRect{Left: 20, Top: 87, Right: 460, Bottom: 153},
+		CodeCardTitle:  LayoutRect{Left: 34, Top: 91, Right: 446, Bottom: 109},
+		CodeDigits:     LayoutRect{Left: 34, Top: 109, Right: 280, Bottom: 149},
+		CodeCountdown:  LayoutRect{Left: 286, Top: 115, Right: 446, Bottom: 143},
+		BtnCopyCode:    LayoutRect{Left: 20, Top: 158, Right: 235, Bottom: 186},
+		BtnRefreshCode: LayoutRect{Left: 245, Top: 158, Right: 460, Bottom: 186},
 
-		QRCardBox:       LayoutRect{Left: 20, Top: 201, Right: 460, Bottom: 451},
-		QRPrompt:        LayoutRect{Left: 32, Top: 207, Right: 448, Bottom: 243},
-		QRBitmap:        LayoutRect{Left: 165, Top: 247, Right: 315, Bottom: 397},
-		LegacyLabel:     LayoutRect{Left: 32, Top: 409, Right: 448, Bottom: 447},
-		BtnToggleLegacy: LayoutRect{Left: 20, Top: 457, Right: 300, Bottom: 487},
-		BtnCopyLegacy:   LayoutRect{Left: 310, Top: 457, Right: 460, Bottom: 487},
+		QRCardBox:       LayoutRect{Left: 20, Top: 191, Right: 460, Bottom: 421},
+		QRPrompt:        LayoutRect{Left: 32, Top: 196, Right: 448, Bottom: 232},
+		QRBitmap:        LayoutRect{Left: 174, Top: 236, Right: 306, Bottom: 368},
+		LegacyLabel:     LayoutRect{Left: 32, Top: 380, Right: 448, Bottom: 416},
+		BtnToggleLegacy: LayoutRect{Left: 20, Top: 426, Right: 300, Bottom: 454},
+		BtnCopyLegacy:   LayoutRect{Left: 310, Top: 426, Right: 460, Bottom: 454},
 
-		RelayCardBox:      LayoutRect{Left: 20, Top: 493, Right: 460, Bottom: 567},
-		RelaySectionLabel: LayoutRect{Left: 32, Top: 498, Right: 448, Bottom: 516},
-		EditRelayURL:      LayoutRect{Left: 32, Top: 518, Right: 284, Bottom: 544},
-		BtnApplyRelay:     LayoutRect{Left: 290, Top: 518, Right: 354, Bottom: 544},
-		BtnResetRelay:     LayoutRect{Left: 360, Top: 518, Right: 448, Bottom: 544},
-		RelayStatusLine:   LayoutRect{Left: 32, Top: 546, Right: 448, Bottom: 564},
+		RelayCardBox:      LayoutRect{Left: 20, Top: 459, Right: 460, Bottom: 531},
+		RelaySectionLabel: LayoutRect{Left: 32, Top: 463, Right: 448, Bottom: 480},
+		EditRelayURL:      LayoutRect{Left: 32, Top: 482, Right: 284, Bottom: 508},
+		BtnApplyRelay:     LayoutRect{Left: 290, Top: 482, Right: 354, Bottom: 508},
+		BtnResetRelay:     LayoutRect{Left: 360, Top: 482, Right: 448, Bottom: 508},
+		RelayStatusLine:   LayoutRect{Left: 32, Top: 510, Right: 448, Bottom: 527},
 
-		ScopeNote: LayoutRect{Left: 20, Top: 572, Right: 460, Bottom: 620},
+		BtnRestartAdmin: LayoutRect{Left: 20, Top: 536, Right: 460, Bottom: 564},
+		ScopeNote:       LayoutRect{Left: 20, Top: 569, Right: 460, Bottom: 626},
 	}
 }
 
@@ -300,7 +302,8 @@ func ComputeCardLayout(requestedDPI int32, workArea LayoutRect, nonClientW, nonC
 		BtnResetRelay:     scaleRect(dip.BtnResetRelay, effDPI),
 		RelayStatusLine:   scaleRect(dip.RelayStatusLine, effDPI),
 
-		ScopeNote: scaleRect(dip.ScopeNote, effDPI),
+		BtnRestartAdmin: scaleRect(dip.BtnRestartAdmin, effDPI),
+		ScopeNote:       scaleRect(dip.ScopeNote, effDPI),
 	}
 	out.OuterWidth = out.ClientWidth + nonClientW
 	out.OuterHeight = out.ClientHeight + nonClientH
@@ -341,6 +344,7 @@ func DiffSnapshots(prev, next StateSnapshot) SnapshotDiff {
 		prev.CaptureBackend != next.CaptureBackend ||
 		prev.AgentReady != next.AgentReady ||
 		prev.DetectedCLICount != next.DetectedCLICount ||
+		prev.IsElevated != next.IsElevated ||
 		prev.Code.Code != next.Code.Code ||
 		prev.Code.IsPairingEnabled != next.Code.IsPairingEnabled ||
 		prev.Code.IsRateLimited != next.Code.IsRateLimited ||

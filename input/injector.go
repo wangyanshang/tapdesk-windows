@@ -23,6 +23,12 @@ type Backend interface {
 	KeyUnicode(r rune, down bool)
 }
 
+// DesktopAwareBackend is an optional Backend extension that accepts the captured monitor's
+// virtual-desktop origin and size for accurate multi-monitor and mixed-DPI pointer mapping.
+type DesktopAwareBackend interface {
+	MoveMouseAbsoluteRect(x, y, fbW, fbH, originX, originY, capW, capH int)
+}
+
 // Injector handles RFB pointer & keyboard events while tracking all pressed buttons and keys
 // so FlushAll() guarantees zero stuck modifiers or mouse buttons on disconnect/timeout.
 type Injector struct {
@@ -41,15 +47,24 @@ func NewInjector(backend Backend) *Injector {
 	}
 }
 
-// PointerEvent processes an RFB PointerEvent (buttonMask, x, y).
+// PointerEvent processes an RFB PointerEvent (buttonMask, x, y) assuming origin (0, 0).
 func (in *Injector) PointerEvent(mask uint8, x, y uint16, fbW, fbH int) {
+	in.PointerEventInRect(mask, x, y, fbW, fbH, 0, 0, fbW, fbH)
+}
+
+// PointerEventInRect processes an RFB PointerEvent mapped into the captured monitor desktop rectangle.
+func (in *Injector) PointerEventInRect(mask uint8, x, y uint16, fbW, fbH, originX, originY, capW, capH int) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	if in.backend == nil {
 		return
 	}
 
-	in.backend.MoveMouseAbsolute(int(x), int(y), fbW, fbH)
+	if dab, ok := in.backend.(DesktopAwareBackend); ok {
+		dab.MoveMouseAbsoluteRect(int(x), int(y), fbW, fbH, originX, originY, capW, capH)
+	} else {
+		in.backend.MoveMouseAbsolute(int(x), int(y), fbW, fbH)
+	}
 
 	// Discrete physical buttons (left, middle, right)
 	for _, btn := range [3]uint8{ButtonLeft, ButtonMiddle, ButtonRight} {

@@ -58,6 +58,9 @@ type CompanionStatus struct {
 	CompanionVersion     string   `json:"companionVersion"`
 	Version              string   `json:"version"`
 	Capabilities         []string `json:"capabilities,omitempty"`
+	IsElevated           bool     `json:"isElevated"`
+	ForegroundElevated   bool     `json:"foregroundElevated"`
+	UIPIBlocked          bool     `json:"uipiBlocked"`
 }
 
 type CompanionRequest struct {
@@ -268,6 +271,7 @@ func (cs *connSession) closeEventWriter() {
 // - [4B BE len] -> AES-256-GCM control channel with ReplayGuard, windows.focus, and embedded ade.v1
 type Server struct {
 	cfg         ServerConfig
+	ownsPower   bool
 	keyMu       sync.RWMutex
 	sharedKey   []byte
 	replayGuard *ReplayGuard
@@ -294,11 +298,14 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.AppSwitcher == nil {
 		cfg.AppSwitcher = NewPlatformAppSwitcher()
 	}
+	ownsPower := false
 	if cfg.Power == nil {
 		cfg.Power = NewPlatformPowerController()
+		ownsPower = true
 	}
 	srv := &Server{
 		cfg:         cfg,
+		ownsPower:   ownsPower,
 		sharedKey:   append([]byte(nil), cfg.SharedKey...),
 		replayGuard: NewReplayGuard(),
 		relayClipRL: NewRelayClipboardRateLimiter(),
@@ -355,6 +362,11 @@ func (s *Server) Close() error {
 		_ = c.Close()
 	}
 	s.wg.Wait()
+	if s.ownsPower {
+		if c, ok := s.cfg.Power.(interface{ Close() error }); ok {
+			_ = c.Close()
+		}
+	}
 	return nil
 }
 
@@ -715,7 +727,13 @@ func (s *Server) handleControlRequest(cs *connSession, plain []byte, peerIP stri
 	case "apps.activate":
 		apps, err := s.cfg.AppSwitcher.ActivateApp(req.BundleID, req.PID)
 		if err != nil {
-			return CompanionResponse{V: req.V, ID: req.ID, OK: false, Error: err.Error()}
+			return CompanionResponse{
+				V:         req.V,
+				ID:        req.ID,
+				OK:        false,
+				Error:     err.Error(),
+				ErrorCode: ErrorCodeOf(err),
+			}
 		}
 		return CompanionResponse{V: req.V, ID: req.ID, OK: true, Apps: apps}
 

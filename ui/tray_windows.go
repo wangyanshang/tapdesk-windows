@@ -65,6 +65,7 @@ var (
 	procSendMessageW             = modUser32UI.NewProc("SendMessageW")
 	procGetSystemMetricsUI       = modUser32UI.NewProc("GetSystemMetrics")
 	procSetWindowPos             = modUser32UI.NewProc("SetWindowPos")
+	procEnableWindow             = modUser32UI.NewProc("EnableWindow")
 
 	procCreateSolidBrush       = modGdi32UI.NewProc("CreateSolidBrush")
 	procDeleteObjectUI         = modGdi32UI.NewProc("DeleteObject")
@@ -119,6 +120,7 @@ const (
 	wmRefreshUI     = wmApp + 2
 	wmSnapFull      = wmApp + 3
 	wmSnapCountdown = wmApp + 4
+	wmElevateQuit   = wmApp + 5
 
 	swHide    = 0
 	swShow    = 5
@@ -161,8 +163,9 @@ const (
 	idMenuAwake       = 1003
 	idMenuAutoStart   = 1004
 	idMenuQuit        = 1005
-	idMenuRelayGlobal = 1006
-	idMenuAgentStatus = 1008
+	idMenuRelayGlobal  = 1006
+	idMenuAgentStatus  = 1008
+	idMenuRestartAdmin = 1009
 
 	idBtnCopyCode     = 2001
 	idBtnRefreshCode  = 2002
@@ -171,8 +174,11 @@ const (
 	idEditRelayURL    = 2005
 	idBtnApplyRelay   = 2006
 	idBtnResetRelay   = 2007
+	idBtnRestartAdmin = 2008
 
-	timerRefreshID = 1
+	timerRefreshID         = 1
+	timerCopyCodeResetID   = 2
+	timerCopyLegacyResetID = 3
 )
 
 type wndClassExW struct {
@@ -277,6 +283,8 @@ type Win32Controller struct {
 	editRelayURL       uintptr
 	btnApplyRelay      uintptr
 	btnResetRelay      uintptr
+	btnRestartAdmin    uintptr
+	elevating          atomic.Bool
 	showLegacySecret   bool
 	inSizeMove         bool
 	needsPostMoveClamp bool
@@ -383,7 +391,15 @@ func (w *Win32Controller) Run() error {
 		return fmt.Errorf("CreateWindowExW failed: %v", err)
 	}
 	w.setHWND(hwnd)
-	defer w.setHWND(0)
+	if w.cb.OnWindowHandleChanged != nil {
+		w.cb.OnWindowHandleChanged(hwnd)
+	}
+	defer func() {
+		if w.cb.OnWindowHandleChanged != nil {
+			w.cb.OnWindowHandleChanged(0)
+		}
+		w.setHWND(0)
+	}()
 
 	if procGetDpiForWindow.Find() == nil {
 		if d, _, _ := procGetDpiForWindow.Call(hwnd); d >= uintptr(BaseDPI) {
@@ -696,6 +712,7 @@ func (w *Win32Controller) applyControlFonts() {
 	setFont(w.editRelayURL, w.fontSmall)
 	setFont(w.btnApplyRelay, w.fontButton)
 	setFont(w.btnResetRelay, w.fontButton)
+	setFont(w.btnRestartAdmin, w.fontButton)
 }
 
 func (w *Win32Controller) destroyGDIResources() {
@@ -753,6 +770,15 @@ func (w *Win32Controller) createControls(hInst uintptr) {
 	}
 	w.btnApplyRelay = makeBtn(w.str.BtnApplyRelay, idBtnApplyRelay, l.BtnApplyRelay)
 	w.btnResetRelay = makeBtn(w.str.BtnDefaultRelay, idBtnResetRelay, l.BtnResetRelay)
+
+	adminLabel := w.str.BtnRestartAdmin
+	if snap.IsElevated {
+		adminLabel = w.str.BtnAlreadyAdmin
+	}
+	w.btnRestartAdmin = makeBtn(adminLabel, idBtnRestartAdmin, l.BtnRestartAdmin)
+	if snap.IsElevated && w.btnRestartAdmin != 0 && procEnableWindow.Find() == nil {
+		procEnableWindow.Call(w.btnRestartAdmin, 0)
+	}
 }
 
 func (w *Win32Controller) repositionControls() {
@@ -769,6 +795,7 @@ func (w *Win32Controller) repositionControls() {
 	move(w.editRelayURL, l.EditRelayURL)
 	move(w.btnApplyRelay, l.BtnApplyRelay)
 	move(w.btnResetRelay, l.BtnResetRelay)
+	move(w.btnRestartAdmin, l.BtnRestartAdmin)
 }
 
 func (w *Win32Controller) readEditText(hwnd uintptr) string {
@@ -859,6 +886,13 @@ func (w *Win32Controller) showTrayMenu() {
 	procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
 	addItem(idMenuAwake, w.str.MenuPreventSleep, snap.PreventSleep)
 	addItem(idMenuAutoStart, w.str.MenuStartAtLogin, snap.StartAtLogin)
+	procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
+	if snap.IsElevated {
+		adminText, _ := syscall.UTF16PtrFromString(w.str.MenuAlreadyAdmin)
+		procAppendMenuW.Call(hMenu, mfString|mfGrayed|mfChecked, idMenuRestartAdmin, uintptr(unsafe.Pointer(adminText)))
+	} else {
+		addItem(idMenuRestartAdmin, w.str.MenuRestartAdmin, false)
+	}
 	procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
 	addItem(idMenuQuit, w.str.MenuQuit, false)
 
@@ -1206,8 +1240,23 @@ func win32WndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			w.handleDPIChanged(int32(wParam & 0xFFFF))
 			return 0
 		case wmTimer:
-			if w.isWindowVisible() {
-				w.requestAsyncRefresh()
+			switch wParam {
+			case timerRefreshID:
+				if w.isWindowVisible() {
+					w.requestAsyncRefresh()
+				}
+			case timerCopyCodeResetID:
+				procKillTimer.Call(hwnd, timerCopyCodeResetID)
+				if w.btnCopyCode != 0 {
+					p, _ := syscall.UTF16PtrFromString(w.str.BtnCopyCode)
+					procSetWindowTextW.Call(w.btnCopyCode, uintptr(unsafe.Pointer(p)))
+				}
+			case timerCopyLegacyResetID:
+				procKillTimer.Call(hwnd, timerCopyLegacyResetID)
+				if w.btnCopyLegacy != 0 {
+					p, _ := syscall.UTF16PtrFromString(w.str.BtnCopyLegacy)
+					procSetWindowTextW.Call(w.btnCopyLegacy, uintptr(unsafe.Pointer(p)))
+				}
 			}
 			return 0
 		case wmRefreshUI:
@@ -1223,11 +1272,19 @@ func win32WndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				w.invalidateRect(w.layout.CodeCountdown)
 			}
 			return 0
+		case wmElevateQuit:
+			if w.cb.Quit != nil {
+				w.cb.Quit()
+			}
+			procDestroyWindow.Call(hwnd)
+			return 0
 		case wmClose:
 			// Hide to system tray instead of quitting
 			procShowWindowUI.Call(hwnd, swHide)
 			return 0
 		case wmDestroy:
+			procKillTimer.Call(hwnd, timerCopyCodeResetID)
+			procKillTimer.Call(hwnd, timerCopyLegacyResetID)
 			w.stopBackground()
 			w.destroyGDIResources()
 			procPostQuitMessage.Call(0)
@@ -1244,6 +1301,11 @@ func win32WndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			}
 			return 0
 		case wmCommand:
+			notifyCode := uint16((wParam >> 16) & 0xFFFF)
+			if notifyCode != 0 {
+				// Only handle BN_CLICKED / menu item / accelerator==0 notifications.
+				return 0
+			}
 			cmdID := uint16(wParam & 0xFFFF)
 			switch cmdID {
 			case idMenuShowCard:
@@ -1253,7 +1315,11 @@ func win32WndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				w.invalidateFull()
 			case idMenuCopyCode, idBtnCopyCode:
 				if w.cb.CopySixDigitCode != nil {
-					w.cb.CopySixDigitCode()
+					if err := w.cb.CopySixDigitCode(); err == nil && w.btnCopyCode != 0 {
+						p, _ := syscall.UTF16PtrFromString(w.str.BtnCopied)
+						procSetWindowTextW.Call(w.btnCopyCode, uintptr(unsafe.Pointer(p)))
+						procSetTimer.Call(hwnd, timerCopyCodeResetID, 1500, 0)
+					}
 				}
 			case idBtnRefreshCode:
 				if w.cb.RefreshSixDigit != nil {
@@ -1271,7 +1337,11 @@ func win32WndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				w.invalidateFull()
 			case idBtnCopyLegacy:
 				if w.cb.CopyLegacyPasscode != nil {
-					w.cb.CopyLegacyPasscode()
+					if err := w.cb.CopyLegacyPasscode(); err == nil && w.btnCopyLegacy != 0 {
+						p, _ := syscall.UTF16PtrFromString(w.str.BtnCopied)
+						procSetWindowTextW.Call(w.btnCopyLegacy, uintptr(unsafe.Pointer(p)))
+						procSetTimer.Call(hwnd, timerCopyLegacyResetID, 1500, 0)
+					}
 				}
 			case idBtnApplyRelay:
 				w.applyRelayURL(w.readEditText(w.editRelayURL))
@@ -1285,6 +1355,8 @@ func win32WndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				if w.cb.ToggleStartAtLogin != nil {
 					w.cb.ToggleStartAtLogin()
 				}
+			case idBtnRestartAdmin, idMenuRestartAdmin:
+				w.triggerRestartAsAdmin()
 			case idMenuQuit:
 				if w.cb.Quit != nil {
 					w.cb.Quit()
@@ -1296,6 +1368,26 @@ func win32WndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	}
 	ret, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
 	return ret
+}
+
+func (w *Win32Controller) triggerRestartAsAdmin() {
+	snap := w.getCachedSnapshot()
+	if snap.IsElevated || w.cb.RestartAsAdmin == nil {
+		return
+	}
+	if !w.elevating.CompareAndSwap(false, true) {
+		return
+	}
+	owner := w.getHWND()
+	go func() {
+		if err := w.cb.RestartAsAdmin(owner); err != nil {
+			w.elevating.Store(false)
+			return
+		}
+		if hwnd := w.getHWND(); hwnd != 0 {
+			procPostMessageW.Call(hwnd, wmElevateQuit, 0, 0)
+		}
+	}()
 }
 
 // createAppTrayIcon programmatically builds a crisp 32x32 Apple-blue rounded desktop icon via CreateIconIndirect.

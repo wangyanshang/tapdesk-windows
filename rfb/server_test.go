@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -821,4 +822,208 @@ func readFBU(t *testing.T, conn net.Conn, _ io.Reader) []parsedRect {
 		out = append(out, r)
 	}
 	return out
+}
+
+type slowCapturer struct {
+	frame   *capture.Frame
+	delay   time.Duration
+	started chan struct{}
+	once    sync.Once
+	stopCh  chan struct{}
+}
+
+func (c *slowCapturer) Capture() (*capture.Frame, error) {
+	c.once.Do(func() {
+		close(c.started)
+	})
+	timer := time.NewTimer(c.delay)
+	defer timer.Stop()
+	select {
+	case <-c.stopCh:
+		return nil, io.EOF
+	case <-timer.C:
+		return c.frame.Clone(), nil
+	}
+}
+
+func (c *slowCapturer) Size() (int, int) { return c.frame.Width, c.frame.Height }
+func (c *slowCapturer) BackendName() string {
+	return "slow-mock"
+}
+func (c *slowCapturer) Close() error {
+	select {
+	case <-c.stopCh:
+	default:
+		close(c.stopCh)
+	}
+	return nil
+}
+
+type timedButtonEvent struct {
+	down bool
+	at   time.Time
+}
+
+type timedInputBackend struct {
+	btnCh chan timedButtonEvent
+}
+
+func (b *timedInputBackend) MoveMouseAbsolute(int, int, int, int) {}
+func (b *timedInputBackend) MouseButton(button uint8, down bool) {
+	if button == input.ButtonLeft {
+		b.btnCh <- timedButtonEvent{down: down, at: time.Now()}
+	}
+}
+func (b *timedInputBackend) MouseWheel(bool, int32)         {}
+func (b *timedInputBackend) KeyVK(uint16, uint16, bool, bool) {}
+func (b *timedInputBackend) KeyUnicode(rune, bool)            {}
+
+func TestRFBFBUCoalescingPreservesNonIncremental(t *testing.T) {
+	sess := &connSession{
+		fbuNotify: make(chan struct{}, 1),
+	}
+	sess.enqueueFBURequest(true)
+	sess.enqueueFBURequest(false)
+	sess.enqueueFBURequest(true)
+
+	inc, ok := sess.dequeueFBURequest()
+	if !ok {
+		t.Fatal("expected pending FBU request")
+	}
+	if inc {
+		t.Fatal("expected coalesced request to preserve non-incremental (false)")
+	}
+	if _, ok := sess.dequeueFBURequest(); ok {
+		t.Fatal("expected queue empty after dequeue")
+	}
+	sess.enqueueFBURequest(true)
+	inc2, ok2 := sess.dequeueFBURequest()
+	if !ok2 || !inc2 {
+		t.Fatalf("expected subsequent incremental request (true), got ok=%v inc=%v", ok2, inc2)
+	}
+}
+
+func TestRFBPointerNotStalledBySlowCapturer(t *testing.T) {
+	slowCap := &slowCapturer{
+		frame:   capture.NewStubCapturer(64, 64).CaptureNoErr(),
+		delay:   200 * time.Millisecond,
+		started: make(chan struct{}),
+		stopCh:  make(chan struct{}),
+	}
+	defer slowCap.Close()
+
+	timedBackend := &timedInputBackend{btnCh: make(chan timedButtonEvent, 8)}
+	secret := "Xk92Pm4Q"
+	srv, err := NewServer(Config{
+		DesktopName:  "Win11-Decoupled",
+		Secret:       secret,
+		Capturer:     slowCap,
+		InputBackend: timedBackend,
+		ReadTimeout:  10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	port, err := srv.StartWithFallback(0, 0)
+	if err != nil {
+		t.Fatalf("StartWithFallback: %v", err)
+	}
+	defer srv.Close()
+
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		_ = tcp.SetNoDelay(true)
+	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	ver := make([]byte, 12)
+	if _, err := io.ReadFull(conn, ver); err != nil {
+		t.Fatalf("read banner: %v", err)
+	}
+	_, _ = conn.Write([]byte(ProtocolVersion))
+	sec := make([]byte, 2)
+	_, _ = io.ReadFull(conn, sec)
+	_, _ = conn.Write([]byte{SecurityTypeVNCAuth})
+	ch := make([]byte, 16)
+	_, _ = io.ReadFull(conn, ch)
+	goodResp, _ := VNCAuthEncrypt(ch, secret)
+	_, _ = conn.Write(goodResp)
+	var status [4]byte
+	if _, err := io.ReadFull(conn, status[:]); err != nil || binary.BigEndian.Uint32(status[:]) != 0 {
+		t.Fatalf("auth failed: status=%v err=%v", status, err)
+	}
+	_, _ = conn.Write([]byte{1}) // ClientInit
+	srvInit := make([]byte, 24+len("Win11-Decoupled"))
+	if _, err := io.ReadFull(conn, srvInit); err != nil {
+		t.Fatalf("ServerInit: %v", err)
+	}
+
+	sendSetEncodings(conn, []int32{EncodingRaw})
+	sendFBURequest(conn, false, 64, 64)
+
+	select {
+	case <-slowCap.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow capturer did not start")
+	}
+
+	// Send down -> 45ms -> up WHILE slowCapturer is blocked for 200ms.
+	var ptrDown [6]byte
+	ptrDown[0] = ClientMsgPointerEvent
+	ptrDown[1] = input.ButtonLeft
+	binary.BigEndian.PutUint16(ptrDown[2:4], 20)
+	binary.BigEndian.PutUint16(ptrDown[4:6], 30)
+	sendDownAt := time.Now()
+	if _, err := conn.Write(ptrDown[:]); err != nil {
+		t.Fatalf("write ptrDown: %v", err)
+	}
+	var evDown timedButtonEvent
+	select {
+	case evDown = <-timedBackend.btnCh:
+	case <-time.After(150 * time.Millisecond):
+		t.Fatal("pointer down stalled behind slow capturer")
+	}
+	if !evDown.down {
+		t.Fatal("expected first event to be button down")
+	}
+	if lat := evDown.at.Sub(sendDownAt); lat >= 20*time.Millisecond {
+		t.Fatalf("pointer down latency %v >= 20ms while capturer stalled", lat)
+	}
+
+	time.Sleep(45 * time.Millisecond)
+
+	var ptrUp [6]byte
+	ptrUp[0] = ClientMsgPointerEvent
+	ptrUp[1] = 0
+	binary.BigEndian.PutUint16(ptrUp[2:4], 20)
+	binary.BigEndian.PutUint16(ptrUp[4:6], 30)
+	sendUpAt := time.Now()
+	if _, err := conn.Write(ptrUp[:]); err != nil {
+		t.Fatalf("write ptrUp: %v", err)
+	}
+	var evUp timedButtonEvent
+	select {
+	case evUp = <-timedBackend.btnCh:
+	case <-time.After(150 * time.Millisecond):
+		t.Fatal("pointer up stalled behind slow capturer")
+	}
+	if evUp.down {
+		t.Fatal("expected second event to be button up")
+	}
+	if lat := evUp.at.Sub(sendUpAt); lat >= 20*time.Millisecond {
+		t.Fatalf("pointer up latency %v >= 20ms while capturer stalled", lat)
+	}
+	if hold := evUp.at.Sub(evDown.at); hold < 35*time.Millisecond {
+		t.Fatalf("click hold collapsed to %v, want >= 35ms", hold)
+	}
+
+	// Ensure the in-flight framebuffer update still completes cleanly.
+	rects := readFBU(t, conn, nil)
+	if len(rects) != 1 || rects[0].enc != EncodingRaw {
+		t.Fatalf("expected Raw full frame after slow capture, got %+v", rects)
+	}
 }

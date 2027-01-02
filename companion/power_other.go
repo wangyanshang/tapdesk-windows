@@ -39,6 +39,10 @@ func (p *StubPowerController) BatteryInfo() (*int, *bool, *bool) {
 	return nil, nil, nil
 }
 
+func (p *StubPowerController) Close() error {
+	return nil
+}
+
 func PlatformOSVersion() string {
 	return "Windows 11 (Simulated)"
 }

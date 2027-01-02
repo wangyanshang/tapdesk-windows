@@ -60,6 +60,17 @@ type ClipboardBackend interface {
 	WriteImagePNG(pngData []byte) error
 }
 
+// SetClipboardOwnerHWND associates an owner window handle with backends that support it
+// (Win32 OpenClipboard(hwnd) avoids undefined clipboard ownership when a GUI window exists).
+func SetClipboardOwnerHWND(backend ClipboardBackend, hwnd uintptr) {
+	if backend == nil {
+		return
+	}
+	if ob, ok := backend.(interface{ SetOwnerHWND(uintptr) }); ok {
+		ob.SetOwnerHWND(hwnd)
+	}
+}
+
 // ComputeClipHash computes lowercase_hex(SHA256(UTF8(kind + ":") || bytes)) matching TapDesk Mac Companion 2.3.0.
 func ComputeClipHash(kind string, data []byte) string {
 	h := sha256.New()

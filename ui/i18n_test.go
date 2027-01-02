@@ -61,8 +61,11 @@ func TestEnglishStringsZeroHanAndNoWebCN(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(en.WindowTitle, "1.1.3") || !strings.Contains(en.TrayTip, "1.1.3") {
-		t.Fatalf("expected version 1.1.3 in English titles, got %q / %q", en.WindowTitle, en.TrayTip)
+	if !strings.Contains(en.WindowTitle, "1.1.4") || !strings.Contains(en.TrayTip, "1.1.4") {
+		t.Fatalf("expected version 1.1.4 in English titles, got %q / %q", en.WindowTitle, en.TrayTip)
+	}
+	if !strings.Contains(en.ScopeNote, "Task Manager") || !strings.Contains(en.ScopeNote, "Restart as Administrator") {
+		t.Fatalf("EN ScopeNote must explain elevated Task Manager restart guidance: %q", en.ScopeNote)
 	}
 	if !strings.Contains(strings.ToLower(en.LegacyHiddenHint), "passwordless") ||
 		!strings.Contains(strings.ToLower(en.LegacyHiddenHint), "qr") ||
@@ -82,8 +85,11 @@ func TestEnglishStringsZeroHanAndNoWebCN(t *testing.T) {
 
 func TestChineseStringsPopulatedAndNoWebCN(t *testing.T) {
 	zh := StringsFor(LocaleZH)
-	if !strings.Contains(zh.WindowTitle, "1.1.3") || !strings.Contains(zh.WindowTitle, "掌控电脑") {
+	if !strings.Contains(zh.WindowTitle, "1.1.4") || !strings.Contains(zh.WindowTitle, "掌控电脑") {
 		t.Fatalf("unexpected ZH WindowTitle: %q", zh.WindowTitle)
+	}
+	if !strings.Contains(zh.ScopeNote, "任务管理器") || !strings.Contains(zh.ScopeNote, "以管理员身份重启") {
+		t.Fatalf("ZH ScopeNote must explain elevated Task Manager restart guidance: %q", zh.ScopeNote)
 	}
 	if !strings.Contains(zh.LegacyHiddenHint, "6 位") ||
 		!strings.Contains(zh.LegacyHiddenHint, "免密") ||

@@ -3,7 +3,9 @@
 package companion
 
 import (
+	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -43,28 +45,111 @@ type rtlOSVersionInfoW struct {
 	CSDVersion        [128]uint16
 }
 
-// Win32PowerController manages SetThreadExecutionState, LockWorkStation, and battery status.
+type powerReq struct {
+	enabled bool
+	respCh  chan error
+}
+
+// Win32PowerController manages SetThreadExecutionState on a dedicated LockOSThread worker
+// goroutine (because ES_CONTINUOUS is bound per OS thread), plus LockWorkStation and battery status.
 type Win32PowerController struct {
 	mu          sync.Mutex
 	awakeLocked bool
+	started     bool
+	closed      bool
+	reqCh       chan powerReq
+	stopCh      chan struct{}
+	doneCh      chan struct{}
 }
 
 func NewPlatformPowerController() PowerController {
 	return &Win32PowerController{}
 }
 
+func (p *Win32PowerController) ensureStartedLocked() error {
+	if p.closed {
+		return errors.New("power: controller closed")
+	}
+	if p.started {
+		return nil
+	}
+	p.reqCh = make(chan powerReq)
+	p.stopCh = make(chan struct{})
+	p.doneCh = make(chan struct{})
+	p.started = true
+	go p.execStateWorker(p.reqCh, p.stopCh, p.doneCh)
+	return nil
+}
+
+func (p *Win32PowerController) execStateWorker(reqCh <-chan powerReq, stopCh <-chan struct{}, doneCh chan<- struct{}) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	defer close(doneCh)
+	defer func() {
+		procSetThreadExecState.Call(esContinuous)
+	}()
+
+	for {
+		select {
+		case <-stopCh:
+			return
+		case req := <-reqCh:
+			flags := esContinuous
+			if req.enabled {
+				flags |= esSystemRequired | esDisplayRequired
+			}
+			r, _, err := procSetThreadExecState.Call(flags)
+			if r == 0 {
+				req.respCh <- err
+			} else {
+				req.respCh <- nil
+			}
+		}
+	}
+}
+
 func (p *Win32PowerController) SetAwake(enabled bool) error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	flags := esContinuous
-	if enabled {
-		flags |= esSystemRequired | esDisplayRequired
-	}
-	r, _, err := procSetThreadExecState.Call(flags)
-	if r == 0 {
+	if err := p.ensureStartedLocked(); err != nil {
+		p.mu.Unlock()
 		return err
 	}
+	reqCh := p.reqCh
+	stopCh := p.stopCh
+	p.mu.Unlock()
+
+	respCh := make(chan error, 1)
+	select {
+	case reqCh <- powerReq{enabled: enabled, respCh: respCh}:
+	case <-stopCh:
+		return errors.New("power: controller closed")
+	}
+	if err := <-respCh; err != nil {
+		return err
+	}
+	p.mu.Lock()
 	p.awakeLocked = enabled
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *Win32PowerController) Close() error {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	p.closed = true
+	started := p.started
+	stopCh := p.stopCh
+	doneCh := p.doneCh
+	p.awakeLocked = false
+	p.mu.Unlock()
+
+	if started {
+		close(stopCh)
+		<-doneCh
+	}
 	return nil
 }
 

@@ -31,8 +31,8 @@ const (
 	RelayClipboardWindow          = 60 * time.Second
 )
 
-// CompanionVersion is injectable at build time via -ldflags "-X mactap-windows/companion.CompanionVersion=1.1.3".
-var CompanionVersion = "1.1.3"
+// CompanionVersion is injectable at build time via -ldflags "-X mactap-windows/companion.CompanionVersion=1.1.4".
+var CompanionVersion = "1.1.4"
 
 var (
 	DefaultCapabilities    = []string{"rfb", "companion.v2", "clipboard.v2", "file.lan.v1", "ade.v1", "windows.focus.v1"}
